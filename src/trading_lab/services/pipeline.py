@@ -12,6 +12,8 @@ from trading_lab.domain.models import (
     PortfolioSnapshot,
     PositionRecord,
     ReflectionReport,
+    RiskDecision,
+    TradeAction,
     utc_now,
 )
 from trading_lab.interfaces.contracts import (
@@ -24,6 +26,7 @@ from trading_lab.interfaces.contracts import (
     RiskGate,
     TradeLedgerRepository,
 )
+from trading_lab.quant.schemas import ShadowEvaluationRecord
 from trading_lab.quant.shadow import ShadowQuantObserver
 
 logger = logging.getLogger(__name__)
@@ -130,12 +133,12 @@ class TradingPipelineOrchestrator:
                 current_position=current_position,
                 broker_mode=self._broker.mode,
             )
-            self._repo.save_risk_decision(decision)
 
-            # Non-blocking shadow quant evaluation right after qwen3 + RiskGate decision.
+            # Evaluate quant layer (non-blocking in shadow mode; tightening-only in active mode).
+            quant_eval: ShadowEvaluationRecord | None = None
             if self._shadow_observer is not None:
                 try:
-                    self._shadow_observer.observe(
+                    quant_eval = self._shadow_observer.observe(
                         thesis=thesis,
                         decision=decision,
                         equity=current_snapshot.equity,
@@ -143,21 +146,28 @@ class TradingPipelineOrchestrator:
                     )
                 except Exception as exc:
                     logger.warning(
-                        "Non-blocking shadow observer error for %s: %s",
+                        "Non-blocking quant observer error for %s: %s",
                         symbol,
                         exc,
                     )
 
-            if decision.approved:
+            effective_decision = self._apply_active_quant_gate(
+                decision=decision,
+                quant_eval=quant_eval,
+                reference_price=indicators.latest_close,
+            )
+            self._repo.save_risk_decision(effective_decision)
+
+            if effective_decision.approved:
                 decisions_approved += 1
                 order_req = OrderRequest(
                     thesis_id=thesis.id,
-                    risk_decision_id=decision.id,
+                    risk_decision_id=effective_decision.id,
                     symbol=symbol,
                     action=thesis.action,
-                    quantity=decision.approved_quantity,
+                    quantity=effective_decision.approved_quantity,
                     reference_price=indicators.latest_close,
-                    stop_loss_price=decision.approved_stop_loss_price,
+                    stop_loss_price=effective_decision.approved_stop_loss_price,
                     stop_loss_pct=thesis.stop_loss_pct,
                     paper_only=self._settings.paper_only,
                 )
@@ -165,7 +175,7 @@ class TradingPipelineOrchestrator:
                 self._repo.save_execution(execution)
                 if execution.status in {"filled", "submitted", "accepted", "new"}:
                     orders_executed += 1
-            elif decision.rule_code != "HOLD_NO_ACTION":
+            elif effective_decision.rule_code != "HOLD_NO_ACTION":
                 decisions_rejected += 1
 
         final_positions = await self._broker.get_positions(latest_prices)
@@ -193,6 +203,77 @@ class TradingPipelineOrchestrator:
     async def run_weekly_reflection(self, window_days: int = 7) -> ReflectionReport:
         async with self._lock:
             return await self._reflection.run_weekly_reflection(window_days=window_days)
+
+    def _apply_active_quant_gate(
+        self,
+        *,
+        decision: RiskDecision,
+        quant_eval: ShadowEvaluationRecord | None,
+        reference_price: float,
+    ) -> RiskDecision:
+        """Apply tightening-only quant gate/sizing when QUANT_GATE_MODE='active'.
+
+        DeterministicRiskGate remains the immutable safety authority: this method can
+        never approve a rejected decision, block a risk-reducing SELL, remove stop-losses,
+        or increase position size above RiskGate's approved cap.
+        """
+        if self._settings.quant_gate_mode != "active":
+            return decision
+        if quant_eval is None or not decision.approved:
+            return decision
+        if decision.requested_action != TradeAction.BUY:
+            return decision
+
+        if not quant_eval.shadow_approved or quant_eval.shadow_notional <= 0.0:
+            return decision.model_copy(
+                update={
+                    "approved": False,
+                    "rule_code": "RULE_QUANT_GATE_BLOCKED",
+                    "reason": f"Active quant gate blocked BUY: {quant_eval.shadow_reason}",
+                    "approved_quantity": 0.0,
+                    "approved_stop_loss_price": None,
+                }
+            )
+
+        if (
+            reference_price > 0.0
+            and quant_eval.shadow_notional < decision.requested_notional - 1e-4
+        ):
+            capped_notional = round(quant_eval.shadow_notional, 4)
+            scaled_qty = min(
+                decision.approved_quantity,
+                round(capped_notional / reference_price, 6),
+            )
+            if scaled_qty <= 0.0:
+                return decision.model_copy(
+                    update={
+                        "approved": False,
+                        "rule_code": "RULE_QUANT_GATE_BLOCKED",
+                        "reason": "Active quant sizing reduced BUY quantity to zero.",
+                        "approved_quantity": 0.0,
+                        "approved_stop_loss_price": None,
+                    }
+                )
+            return decision.model_copy(
+                update={
+                    "rule_code": "APPROVED_QUANT_SIZED",
+                    "reason": (
+                        f"Active quant gate sized BUY {decision.symbol} from "
+                        f"${decision.requested_notional:,.2f} to ${capped_notional:,.2f} "
+                        f"({quant_eval.volatility_regime.value}, "
+                        f"score={quant_eval.composite_score:+.2f}); "
+                        f"mandatory stop-loss preserved at "
+                        f"${decision.approved_stop_loss_price:,.2f}."
+                        if decision.approved_stop_loss_price is not None
+                        else f"Active quant gate sized BUY {decision.symbol} to "
+                        f"${capped_notional:,.2f}."
+                    ),
+                    "requested_notional": capped_notional,
+                    "approved_quantity": scaled_qty,
+                }
+            )
+
+        return decision
 
     def _build_snapshot(
         self,

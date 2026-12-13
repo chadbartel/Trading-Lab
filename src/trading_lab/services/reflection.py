@@ -15,6 +15,7 @@ from trading_lab.interfaces.contracts import (
     TradeLedgerRepository,
 )
 from trading_lab.quant.guardrails import OutlierGuardrailService, WeightDriftClamper
+from trading_lab.quant.ports import deduplicate_daily_bars
 from trading_lab.quant.schemas import ReflectionGuardrailAudit
 
 logger = logging.getLogger(__name__)
@@ -86,8 +87,12 @@ class WeeklyReflectionService(ReflectionService):
 
         previous_weights = self._repo.get_latest_heuristics()
 
-        benchmark_bars = self._repo.get_bars(
+        raw_benchmark_bars = self._repo.get_bars(
             self._settings.benchmark_symbol.upper(),
+            limit=max(self._settings.lookback_bars * 3, 270),
+        )
+        benchmark_bars = deduplicate_daily_bars(
+            raw_benchmark_bars,
             limit=max(self._settings.lookback_bars, 60),
         )
         outlier_analysis = self._outlier_guardrail.analyze_snapshots(

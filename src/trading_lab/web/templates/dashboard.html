@@ -430,9 +430,11 @@
 
       <section class="card" id="quant-shadow-panel">
         <h2>
-          Quantitative Shadow Layer &amp; Outlier Guardrails
+          Quantitative Gate Layer &amp; Outlier Guardrails
           <span>
-            <span class="badge badge-info">MODE: {{ shadow_summary.quant_gate_mode | upper }}</span>
+            <span class="badge {{ 'badge-ok' if shadow_summary.quant_gate_mode == 'active' else 'badge-info' }}">
+              MODE: {{ shadow_summary.quant_gate_mode | upper }}
+            </span>
             <span class="badge {{ 'badge-ok' if shadow_summary.latest_volatility_regime == 'NORMAL' else ('badge-warn' if shadow_summary.latest_volatility_regime == 'ELEVATED_VOL' else 'badge-err') }}">
               REGIME: {{ shadow_summary.latest_volatility_regime }}
             </span>
