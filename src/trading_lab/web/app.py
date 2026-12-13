@@ -20,6 +20,11 @@ from trading_lab.llm.ollama_engine import OllamaThesisEngine
 from trading_lab.persistence.repository import TimescaleTradeLedgerRepository
 from trading_lab.providers.market_data import build_market_data_provider
 from trading_lab.providers.news import build_news_provider
+from trading_lab.quant import (
+    RealizedVolRegimeClassifier,
+    VolatilityRegime,
+    build_shadow_quant_observer,
+)
 from trading_lab.risk.gate import DeterministicRiskGate
 from trading_lab.scheduler.runner import TradingScheduler
 from trading_lab.services.pipeline import TradingPipelineOrchestrator
@@ -122,6 +127,52 @@ def _build_svg_chart(
     }
 
 
+def _build_shadow_summary(
+    cfg: TradingLabSettings,
+    repo: TradeLedgerRepository,
+    *,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Assemble read-only shadow quant & weekly guardrail summary for API and dashboard."""
+    recent_evals = repo.list_shadow_evaluations(limit=limit)
+    if recent_evals:
+        latest_regime = recent_evals[0].volatility_regime.value
+    else:
+        proxy_bars = repo.get_bars(
+            cfg.benchmark_symbol.upper(),
+            limit=max(cfg.lookback_bars, 90),
+        )
+        if proxy_bars:
+            classifier = RealizedVolRegimeClassifier(
+                outlier_sigma_threshold=cfg.outlier_sigma_threshold,
+            )
+            latest_regime = classifier.classify(proxy_bars).regime.value
+        else:
+            latest_regime = VolatilityRegime.NORMAL.value
+
+    audits = repo.list_reflection_guardrail_audits(limit=20)
+    outlier_events_count = sum(a.outlier_events_count for a in audits)
+    clamped_weight_updates_count = sum(a.clamped_weights_count for a in audits)
+
+    return {
+        "quant_gate_mode": cfg.quant_gate_mode,
+        "latest_volatility_regime": latest_regime,
+        "config": {
+            "target_annual_vol": cfg.quant_target_annual_vol,
+            "risk_per_trade": cfg.quant_risk_per_trade,
+            "outlier_sigma_threshold": cfg.outlier_sigma_threshold,
+            "max_weekly_weight_delta": cfg.max_weekly_weight_delta,
+        },
+        "shadow_evaluation_count": len(recent_evals),
+        "recent_evaluations": [item.model_dump(mode="json") for item in recent_evals],
+        "reflection_guardrails": {
+            "outlier_events_count": outlier_events_count,
+            "clamped_weight_updates_count": clamped_weight_updates_count,
+            "recent_reflections_checked": len(audits),
+        },
+    }
+
+
 def create_app(
     settings: TradingLabSettings | None = None,
     repository: TradeLedgerRepository | None = None,
@@ -152,6 +203,10 @@ def create_app(
             repository=repo,
             llm_engine=llm,
         )
+        shadow_observer = build_shadow_quant_observer(
+            settings=cfg,
+            repository=repo,
+        )
         pipe = TradingPipelineOrchestrator(
             settings=cfg,
             market_data=market_data,
@@ -162,6 +217,7 @@ def create_app(
             broker=broker,
             repository=repo,
             reflection_service=reflection_svc,
+            shadow_observer=shadow_observer,
         )
     else:
         pipe = orchestrator
@@ -296,6 +352,12 @@ def create_app(
             "reflections": [r.model_dump(mode="json") for r in reflections],
         }
 
+    @app.get("/api/quant/shadow-summary")
+    async def api_quant_shadow_summary(
+        limit: int = Query(default=20, ge=1, le=200),
+    ) -> dict[str, Any]:
+        return _build_shadow_summary(cfg, repo, limit=limit)
+
     @app.post("/api/cycles/run")
     async def api_run_cycle() -> dict[str, Any]:
         run = SchedulerRunRecord(job_name="manual_trading_cycle", status="running")
@@ -356,6 +418,8 @@ def create_app(
         theses = repo.list_theses(limit=20)
         decisions = repo.list_risk_decisions(limit=25)
         reflections = repo.list_reflections(limit=5)
+        shadow_evals = repo.list_shadow_evaluations(limit=15)
+        shadow_summary = _build_shadow_summary(cfg, repo, limit=15)
         heuristics = repo.get_latest_heuristics()
         scheduler_runs = repo.list_scheduler_runs(limit=12)
         sched_status = sched.status()
@@ -391,6 +455,8 @@ def create_app(
                 "decisions": decisions,
                 "reflections": reflections,
                 "latest_reflection": reflections[0] if reflections else None,
+                "shadow_summary": shadow_summary,
+                "shadow_evaluations": shadow_evals,
                 "heuristics": heuristics,
                 "scheduler_status": sched_status,
                 "scheduler_runs": scheduler_runs,

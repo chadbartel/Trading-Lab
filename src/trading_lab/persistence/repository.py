@@ -43,6 +43,11 @@ from trading_lab.domain.models import (
     utc_now,
 )
 from trading_lab.interfaces.contracts import TradeLedgerRepository
+from trading_lab.quant.schemas import (
+    ReflectionGuardrailAudit,
+    ShadowEvaluationRecord,
+    VolatilityRegime,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -231,6 +236,48 @@ class TimescaleTradeLedgerRepository(TradeLedgerRepository):
             Column("updated_at", DateTime(timezone=True), nullable=False),
         )
 
+        # Additive shadow-mode quantitative evaluation table (TimescaleDB hypertable on PG16).
+        self.shadow_evaluations = Table(
+            "shadow_evaluations",
+            self.metadata,
+            Column("evaluated_at", DateTime(timezone=True), primary_key=True),
+            Column("id", String(64), primary_key=True),
+            Column("symbol", String(16), nullable=False, index=True),
+            Column("thesis_id", String(64), nullable=False, index=True),
+            Column("risk_decision_id", String(64), nullable=True, index=True),
+            Column("gate_mode", String(16), nullable=False),
+            Column("live_action", String(16), nullable=False),
+            Column("live_approved", Boolean, nullable=False),
+            Column("live_notional", Float, nullable=False),
+            Column("volatility_regime", String(32), nullable=False),
+            Column("realized_vol_20d", Float, nullable=False),
+            Column("baseline_vol_60d", Float, nullable=False),
+            Column("atr_14", Float, nullable=False),
+            Column("composite_score", Float, nullable=False),
+            Column("composite_confidence", Float, nullable=False),
+            Column("signal_breakdown_json", Text, nullable=False),
+            Column("shadow_approved", Boolean, nullable=False),
+            Column("shadow_notional", Float, nullable=False),
+            Column("shadow_reason", Text, nullable=False),
+            Column("market_proxy_symbol", String(16), nullable=False),
+            Column("market_proxy_regime", String(32), nullable=True),
+        )
+
+        # Additive reflection guardrail audit table (avoids altering existing reflection_reports).
+        self.reflection_guardrail_audits = Table(
+            "reflection_guardrail_audits",
+            self.metadata,
+            Column("reflection_id", String(64), primary_key=True),
+            Column("created_at", DateTime(timezone=True), nullable=False, index=True),
+            Column("outlier_events_count", Integer, nullable=False),
+            Column("clamped_weights_count", Integer, nullable=False),
+            Column("clamped_weight_keys_json", Text, nullable=False),
+            Column("raw_return_pct", Float, nullable=False),
+            Column("winsorized_return_pct", Float, nullable=False),
+            Column("outlier_sigma_threshold", Float, nullable=False),
+            Column("max_weekly_weight_delta", Float, nullable=False),
+        )
+
     def init_schema(self) -> None:
         self.metadata.create_all(self.engine)
         if self.engine.dialect.name == "postgresql":
@@ -245,6 +292,12 @@ class TimescaleTradeLedgerRepository(TradeLedgerRepository):
                 conn.execute(
                     text(
                         "SELECT create_hypertable('portfolio_snapshots', 'timestamp', "
+                        "if_not_exists => TRUE);"
+                    )
+                )
+                conn.execute(
+                    text(
+                        "SELECT create_hypertable('shadow_evaluations', 'evaluated_at', "
                         "if_not_exists => TRUE);"
                     )
                 )
@@ -735,27 +788,60 @@ class TimescaleTradeLedgerRepository(TradeLedgerRepository):
                 .mappings()
                 .all()
             )
-        return [
-            ReflectionReport(
-                id=r["id"],
-                created_at=_ensure_utc(r["created_at"]) or utc_now(),
-                window_days=r["window_days"],
-                portfolio_return_pct=r["portfolio_return_pct"],
-                spy_return_pct=r["spy_return_pct"],
-                alpha_vs_spy_pct=r["alpha_vs_spy_pct"],
-                total_theses=r["total_theses"],
-                total_executions=r["total_executions"],
-                total_rejections=r["total_rejections"],
-                summary=r["summary"],
-                lessons_learned=json.loads(r["lessons_learned_json"]),
-                previous_weights=HeuristicWeights.model_validate_json(r["previous_weights_json"]),
-                updated_weights=HeuristicWeights.model_validate_json(r["updated_weights_json"]),
-                artifact_path=r["artifact_path"],
-                model_name=r["model_name"],
-                fallback_used=bool(r["fallback_used"]),
+            audit_rows = (
+                conn.execute(
+                    select(self.reflection_guardrail_audits).where(
+                        self.reflection_guardrail_audits.c.reflection_id.in_(
+                            [r["id"] for r in rows]
+                        )
+                    )
+                )
+                .mappings()
+                .all()
+                if rows
+                else []
             )
-            for r in rows
-        ]
+        audit_by_id = {a["reflection_id"]: a for a in audit_rows}
+        result: list[ReflectionReport] = []
+        for r in rows:
+            audit = audit_by_id.get(r["id"])
+            result.append(
+                ReflectionReport(
+                    id=r["id"],
+                    created_at=_ensure_utc(r["created_at"]) or utc_now(),
+                    window_days=r["window_days"],
+                    portfolio_return_pct=r["portfolio_return_pct"],
+                    spy_return_pct=r["spy_return_pct"],
+                    alpha_vs_spy_pct=r["alpha_vs_spy_pct"],
+                    total_theses=r["total_theses"],
+                    total_executions=r["total_executions"],
+                    total_rejections=r["total_rejections"],
+                    summary=r["summary"],
+                    lessons_learned=json.loads(r["lessons_learned_json"]),
+                    previous_weights=HeuristicWeights.model_validate_json(
+                        r["previous_weights_json"]
+                    ),
+                    updated_weights=HeuristicWeights.model_validate_json(
+                        r["updated_weights_json"]
+                    ),
+                    artifact_path=r["artifact_path"],
+                    model_name=r["model_name"],
+                    fallback_used=bool(r["fallback_used"]),
+                    winsorized_return_pct=(
+                        float(audit["winsorized_return_pct"]) if audit else None
+                    ),
+                    outlier_events_count=(
+                        int(audit["outlier_events_count"]) if audit else 0
+                    ),
+                    clamped_weights_count=(
+                        int(audit["clamped_weights_count"]) if audit else 0
+                    ),
+                    clamped_weight_keys=(
+                        json.loads(audit["clamped_weight_keys_json"]) if audit else []
+                    ),
+                )
+            )
+        return result
 
     def record_scheduler_run(self, run: SchedulerRunRecord) -> None:
         values = {
@@ -798,6 +884,137 @@ class TimescaleTradeLedgerRepository(TradeLedgerRepository):
                 finished_at=_ensure_utc(r["finished_at"]),
                 status=r["status"],
                 summary=r["summary"],
+            )
+            for r in rows
+        ]
+
+    def save_shadow_evaluation(self, record: ShadowEvaluationRecord) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(
+                self.shadow_evaluations.insert().values(
+                    evaluated_at=_ensure_utc(record.evaluated_at),
+                    id=record.id,
+                    symbol=record.symbol.upper(),
+                    thesis_id=record.thesis_id,
+                    risk_decision_id=record.risk_decision_id,
+                    gate_mode=record.gate_mode,
+                    live_action=record.live_action,
+                    live_approved=record.live_approved,
+                    live_notional=record.live_notional,
+                    volatility_regime=record.volatility_regime.value,
+                    realized_vol_20d=record.realized_vol_20d,
+                    baseline_vol_60d=record.baseline_vol_60d,
+                    atr_14=record.atr_14,
+                    composite_score=record.composite_score,
+                    composite_confidence=record.composite_confidence,
+                    signal_breakdown_json=json.dumps(record.signal_breakdown),
+                    shadow_approved=record.shadow_approved,
+                    shadow_notional=record.shadow_notional,
+                    shadow_reason=record.shadow_reason,
+                    market_proxy_symbol=record.market_proxy_symbol.upper(),
+                    market_proxy_regime=(
+                        record.market_proxy_regime.value
+                        if record.market_proxy_regime is not None
+                        else None
+                    ),
+                )
+            )
+
+    def list_shadow_evaluations(self, limit: int = 50) -> list[ShadowEvaluationRecord]:
+        with self.engine.connect() as conn:
+            rows = (
+                conn.execute(
+                    select(self.shadow_evaluations)
+                    .order_by(desc(self.shadow_evaluations.c.evaluated_at))
+                    .limit(limit)
+                )
+                .mappings()
+                .all()
+            )
+        return [
+            ShadowEvaluationRecord(
+                id=r["id"],
+                evaluated_at=_ensure_utc(r["evaluated_at"]) or utc_now(),
+                symbol=r["symbol"],
+                thesis_id=r["thesis_id"],
+                risk_decision_id=r["risk_decision_id"],
+                gate_mode=r["gate_mode"],
+                live_action=r["live_action"],
+                live_approved=bool(r["live_approved"]),
+                live_notional=r["live_notional"],
+                volatility_regime=VolatilityRegime(r["volatility_regime"]),
+                realized_vol_20d=r["realized_vol_20d"],
+                baseline_vol_60d=r["baseline_vol_60d"],
+                atr_14=r["atr_14"],
+                composite_score=r["composite_score"],
+                composite_confidence=r["composite_confidence"],
+                signal_breakdown=json.loads(r["signal_breakdown_json"]),
+                shadow_approved=bool(r["shadow_approved"]),
+                shadow_notional=r["shadow_notional"],
+                shadow_reason=r["shadow_reason"],
+                market_proxy_symbol=r["market_proxy_symbol"],
+                market_proxy_regime=(
+                    VolatilityRegime(r["market_proxy_regime"])
+                    if r["market_proxy_regime"]
+                    else None
+                ),
+            )
+            for r in rows
+        ]
+
+    def save_reflection_guardrail_audit(self, audit: ReflectionGuardrailAudit) -> None:
+        values = {
+            "reflection_id": audit.reflection_id,
+            "created_at": _ensure_utc(audit.created_at),
+            "outlier_events_count": audit.outlier_events_count,
+            "clamped_weights_count": audit.clamped_weights_count,
+            "clamped_weight_keys_json": json.dumps(audit.clamped_weight_keys),
+            "raw_return_pct": audit.raw_return_pct,
+            "winsorized_return_pct": audit.winsorized_return_pct,
+            "outlier_sigma_threshold": audit.outlier_sigma_threshold,
+            "max_weekly_weight_delta": audit.max_weekly_weight_delta,
+        }
+        with self.engine.begin() as conn:
+            exists = conn.execute(
+                select(self.reflection_guardrail_audits.c.reflection_id).where(
+                    self.reflection_guardrail_audits.c.reflection_id == audit.reflection_id
+                )
+            ).first()
+            if exists:
+                conn.execute(
+                    self.reflection_guardrail_audits.update()
+                    .where(
+                        self.reflection_guardrail_audits.c.reflection_id == audit.reflection_id
+                    )
+                    .values(**values)
+                )
+            else:
+                conn.execute(self.reflection_guardrail_audits.insert().values(**values))
+
+    def list_reflection_guardrail_audits(
+        self, limit: int = 20
+    ) -> list[ReflectionGuardrailAudit]:
+        with self.engine.connect() as conn:
+            rows = (
+                conn.execute(
+                    select(self.reflection_guardrail_audits)
+                    .order_by(desc(self.reflection_guardrail_audits.c.created_at))
+                    .limit(limit)
+                )
+                .mappings()
+                .all()
+            )
+        return [
+            ReflectionGuardrailAudit(
+                reflection_id=r["reflection_id"],
+                created_at=_ensure_utc(r["created_at"]) or utc_now(),
+                outlier_events_count=r["outlier_events_count"],
+                clamped_weights_count=r["clamped_weights_count"],
+                clamped_weight_keys=json.loads(r["clamped_weight_keys_json"]),
+                raw_return_pct=r["raw_return_pct"],
+                winsorized_return_pct=r["winsorized_return_pct"],
+                outlier_sigma_threshold=r["outlier_sigma_threshold"],
+                max_weekly_weight_delta=r["max_weekly_weight_delta"],
             )
             for r in rows
         ]

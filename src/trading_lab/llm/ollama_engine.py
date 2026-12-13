@@ -280,7 +280,11 @@ class OllamaThesisEngine(LLMThesisEngine):
         system_prompt = (
             "You are a quantitative trading lab post-mortem analyst. "
             "Review trailing portfolio performance vs SPY, execution activity, and RiskGate "
-            "rejections. Return ONLY a JSON object with this schema:\n"
+            "rejections. Both raw P&L and winsorized P&L (where exogenous black-swan tail "
+            "moves exceeding the configured sigma threshold are clipped) are provided. "
+            "Evaluate normal-regime heuristic quality using winsorized performance and do NOT "
+            "over-react or rewrite global heuristic rules in response to isolated exogenous "
+            "tail shocks. Return ONLY a JSON object with this schema:\n"
             "{\n"
             '  "summary": "2-3 sentence performance post-mortem vs SPY",\n'
             '  "lessons_learned": ["concise bullet 1", "concise bullet 2"],\n'

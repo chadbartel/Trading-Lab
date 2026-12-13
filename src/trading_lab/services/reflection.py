@@ -8,12 +8,14 @@ from datetime import timedelta
 from pathlib import Path
 
 from trading_lab.config import TradingLabSettings
-from trading_lab.domain.models import HeuristicWeights, ReflectionReport, new_id, utc_now
+from trading_lab.domain.models import ReflectionReport, new_id, utc_now
 from trading_lab.interfaces.contracts import (
     LLMThesisEngine,
     ReflectionService,
     TradeLedgerRepository,
 )
+from trading_lab.quant.guardrails import OutlierGuardrailService, WeightDriftClamper
+from trading_lab.quant.schemas import ReflectionGuardrailAudit
 
 logger = logging.getLogger(__name__)
 
@@ -26,10 +28,20 @@ class WeeklyReflectionService(ReflectionService):
         settings: TradingLabSettings,
         repository: TradeLedgerRepository,
         llm_engine: LLMThesisEngine,
+        outlier_guardrail: OutlierGuardrailService | None = None,
+        weight_clamper: WeightDriftClamper | None = None,
     ) -> None:
         self._settings = settings
         self._repo = repository
         self._llm = llm_engine
+        self._outlier_guardrail = outlier_guardrail or OutlierGuardrailService(
+            sigma_threshold=settings.outlier_sigma_threshold,
+        )
+        self._weight_clamper = weight_clamper or WeightDriftClamper(
+            max_weekly_delta=settings.max_weekly_weight_delta,
+            min_weight=0.05,
+            max_weight=0.70,
+        )
 
     async def run_weekly_reflection(self, window_days: int = 7) -> ReflectionReport:
         now = utc_now()
@@ -74,9 +86,38 @@ class WeeklyReflectionService(ReflectionService):
 
         previous_weights = self._repo.get_latest_heuristics()
 
+        benchmark_bars = self._repo.get_bars(
+            self._settings.benchmark_symbol.upper(),
+            limit=max(self._settings.lookback_bars, 60),
+        )
+        outlier_analysis = self._outlier_guardrail.analyze_snapshots(
+            snapshots,
+            window_cutoff=cutoff,
+            benchmark_bars=benchmark_bars,
+            initial_cash=self._settings.initial_cash,
+        )
+        flagged_outliers = [
+            obs.model_dump(mode="json")
+            for obs in outlier_analysis.observations
+            if obs.is_exogenous_outlier
+        ]
+
         context = {
             "window_days": window_days,
             "portfolio_return_pct": round(portfolio_return, 6),
+            "raw_return_pct": outlier_analysis.raw_return_pct,
+            "raw_pnl_dollars": outlier_analysis.raw_pnl_dollars,
+            "winsorized_return_pct": outlier_analysis.winsorized_return_pct,
+            "winsorized_pnl_dollars": outlier_analysis.winsorized_pnl_dollars,
+            "outlier_sigma_threshold": outlier_analysis.sigma_threshold,
+            "outlier_events_count": outlier_analysis.outlier_count,
+            "exogenous_outliers": flagged_outliers,
+            "outlier_guidance": (
+                "Evaluate normal-regime heuristic quality using winsorized P&L rather than "
+                "rewriting global rules for exogenous tail shocks (> "
+                f"{outlier_analysis.sigma_threshold:.1f} sigma). Weekly weight shifts are "
+                f"deterministically capped at +/-{self._weight_clamper.max_weekly_delta:.2f}."
+            ),
             "spy_return_pct": round(spy_return, 6),
             "alpha_vs_spy_pct": alpha_vs_spy,
             "total_theses": len(theses),
@@ -97,13 +138,13 @@ class WeeklyReflectionService(ReflectionService):
             parsed.get("notes") or f"Weekly reflection v{previous_weights.version + 1}"
         ).strip()[:300]
 
-        updated_weights = HeuristicWeights.clamp_and_normalize(
-            raw_suggested,
+        clamp_result = self._weight_clamper.clamp(
+            previous=previous_weights,
+            proposed=raw_suggested,
             version=previous_weights.version + 1,
             notes=notes,
-            min_weight=0.05,
-            max_weight=0.70,
         )
+        updated_weights = clamp_result.weights
         self._repo.save_heuristics(updated_weights)
 
         raw_lessons = parsed.get("lessons_learned")
@@ -128,6 +169,12 @@ class WeeklyReflectionService(ReflectionService):
                 "created_at": now.isoformat(),
                 "window_days": window_days,
                 "portfolio_return_pct": round(portfolio_return, 6),
+                "winsorized_return_pct": outlier_analysis.winsorized_return_pct,
+                "raw_pnl_dollars": outlier_analysis.raw_pnl_dollars,
+                "winsorized_pnl_dollars": outlier_analysis.winsorized_pnl_dollars,
+                "outlier_events_count": outlier_analysis.outlier_count,
+                "clamped_weights_count": len(clamp_result.clamped_keys),
+                "clamped_weight_keys": clamp_result.clamped_keys,
                 "spy_return_pct": round(spy_return, 6),
                 "alpha_vs_spy_pct": alpha_vs_spy,
                 "total_theses": len(theses),
@@ -160,8 +207,25 @@ class WeeklyReflectionService(ReflectionService):
             artifact_path=artifact_path,
             model_name=self._settings.ollama_model,
             fallback_used=fallback_used,
+            winsorized_return_pct=outlier_analysis.winsorized_return_pct,
+            outlier_events_count=outlier_analysis.outlier_count,
+            clamped_weights_count=len(clamp_result.clamped_keys),
+            clamped_weight_keys=clamp_result.clamped_keys,
         )
         self._repo.save_reflection(report)
+        self._repo.save_reflection_guardrail_audit(
+            ReflectionGuardrailAudit(
+                reflection_id=report.id,
+                created_at=now,
+                outlier_events_count=outlier_analysis.outlier_count,
+                clamped_weights_count=len(clamp_result.clamped_keys),
+                clamped_weight_keys=clamp_result.clamped_keys,
+                raw_return_pct=outlier_analysis.raw_return_pct,
+                winsorized_return_pct=outlier_analysis.winsorized_return_pct,
+                outlier_sigma_threshold=outlier_analysis.sigma_threshold,
+                max_weekly_weight_delta=self._weight_clamper.max_weekly_delta,
+            )
+        )
         return report
 
     def _write_artifact(
