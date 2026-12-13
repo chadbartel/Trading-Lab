@@ -28,6 +28,11 @@ from trading_lab.interfaces.contracts import (
 )
 from trading_lab.quant.schemas import ShadowEvaluationRecord
 from trading_lab.quant.shadow import ShadowQuantObserver
+from trading_lab.scheduler.market_clock import (
+    MarketClockGate,
+    market_date_str,
+    resolve_market_timezone,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +53,7 @@ class TradingPipelineOrchestrator:
         repository: TradeLedgerRepository,
         reflection_service: ReflectionService,
         shadow_observer: ShadowQuantObserver | None = None,
+        market_clock_gate: MarketClockGate | None = None,
     ) -> None:
         self._settings = settings
         self._market_data = market_data
@@ -59,6 +65,7 @@ class TradingPipelineOrchestrator:
         self._repo = repository
         self._reflection = reflection_service
         self._shadow_observer = shadow_observer
+        self._market_clock_gate = market_clock_gate
         self._lock = asyncio.Lock()
 
     async def run_trading_cycle(self) -> CycleSummary:
@@ -67,6 +74,26 @@ class TradingPipelineOrchestrator:
 
     async def _run_trading_cycle_locked(self) -> CycleSummary:
         started_at = utc_now()
+        if self._market_clock_gate is not None:
+            gate_result = await asyncio.to_thread(self._market_clock_gate.check)
+            if not gate_result.allowed:
+                return CycleSummary(
+                    started_at=started_at,
+                    finished_at=utc_now(),
+                    broker_mode=self._broker.mode,
+                    symbols_processed=[],
+                    theses_generated=0,
+                    decisions_approved=0,
+                    decisions_rejected=0,
+                    orders_executed=0,
+                    snapshot=self._repo.get_latest_snapshot(),
+                    skipped=True,
+                    skip_reason=gate_result.reason,
+                    next_open=(
+                        gate_result.clock.next_open if gate_result.clock is not None else None
+                    ),
+                )
+
         allowlist = self._settings.allowlist_symbols
         benchmark = self._settings.benchmark_symbol.upper()
         ingest_symbols = list(dict.fromkeys([*allowlist, benchmark]))
@@ -287,7 +314,8 @@ class TradingPipelineOrchestrator:
         positions_value = round(sum(p.market_value for p in positions), 4)
         equity = round(cash + positions_value, 4)
 
-        day_str = now.strftime("%Y-%m-%d")
+        market_tz = resolve_market_timezone(self._settings.scheduler_timezone)
+        day_str = market_date_str(now, tz=market_tz)
         day_anchor = self._repo.get_day_anchor(day_str, equity)
 
         daily_return_pct = (

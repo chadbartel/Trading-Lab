@@ -27,6 +27,7 @@ from trading_lab.quant import (
     deduplicate_daily_bars,
 )
 from trading_lab.risk.gate import DeterministicRiskGate
+from trading_lab.scheduler.market_clock import MarketClockGate, build_market_clock_gate
 from trading_lab.scheduler.runner import TradingScheduler
 from trading_lab.services.pipeline import TradingPipelineOrchestrator
 from trading_lab.services.reflection import WeeklyReflectionService
@@ -184,6 +185,7 @@ def create_app(
     orchestrator: TradingPipelineOrchestrator | None = None,
     llm_engine: LLMThesisEngine | None = None,
     scheduler: TradingScheduler | None = None,
+    market_clock_gate: MarketClockGate | None = None,
 ) -> FastAPI:
     """Create and wire the FastAPI Trading Lab application."""
     cfg = settings or TradingLabSettings()
@@ -212,6 +214,7 @@ def create_app(
             settings=cfg,
             repository=repo,
         )
+        clock_gate = market_clock_gate or build_market_clock_gate(cfg)
         pipe = TradingPipelineOrchestrator(
             settings=cfg,
             market_data=market_data,
@@ -223,6 +226,7 @@ def create_app(
             repository=repo,
             reflection_service=reflection_svc,
             shadow_observer=shadow_observer,
+            market_clock_gate=clock_gate,
         )
     else:
         pipe = orchestrator
@@ -370,11 +374,21 @@ def create_app(
         try:
             summary = await pipe.run_trading_cycle()
             run.finished_at = utc_now()
-            run.status = "success"
-            run.summary = (
-                f"Manual cycle: {len(summary.symbols_processed)} symbols, "
-                f"{summary.orders_executed} executed, {summary.decisions_rejected} rejected"
-            )
+            if summary.skipped:
+                next_open_str = (
+                    summary.next_open.isoformat() if summary.next_open is not None else "unknown"
+                )
+                run.status = "skipped"
+                run.summary = (
+                    f"Manual cycle skipped ({summary.skip_reason or 'market_closed'}); "
+                    f"next_open={next_open_str}"
+                )
+            else:
+                run.status = "success"
+                run.summary = (
+                    f"Manual cycle: {len(summary.symbols_processed)} symbols, "
+                    f"{summary.orders_executed} executed, {summary.decisions_rejected} rejected"
+                )
             repo.record_scheduler_run(run)
             return summary.model_dump(mode="json")
         except Exception as exc:

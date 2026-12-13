@@ -316,4 +316,7 @@ class CycleSummary(BaseModel):
     decisions_approved: int
     decisions_rejected: int
     orders_executed: int
-    snapshot: PortfolioSnapshot
+    snapshot: PortfolioSnapshot | None = None
+    skipped: bool = False
+    skip_reason: str | None = None
+    next_open: datetime | None = None

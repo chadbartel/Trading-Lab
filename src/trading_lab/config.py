@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -55,15 +56,26 @@ class TradingLabSettings(BaseSettings):
     outlier_sigma_threshold: float = Field(default=3.0, gt=0.0, le=20.0)
     max_weekly_weight_delta: float = Field(default=0.10, gt=0.0, le=0.65)
 
-    # Scheduler
+    # Scheduler & Market Clock Gate
     scheduler_enabled: bool = Field(default=True)
     scheduler_timezone: str = Field(default="America/New_York")
-    scheduler_market_cron: str = Field(default="*/30 9-16 * * 1-5")
-    scheduler_reflection_cron: str = Field(default="0 10 * * 6")
+    scheduler_market_cron: str = Field(default="*/30 9-16 * * mon-fri")
+    scheduler_reflection_cron: str = Field(default="0 10 * * sat")
+    require_market_open: bool = Field(default=True)
 
     # Filesystem paths (mounted under /mnt/ollama_storage/trading_lab on monolith)
     log_dir: str = Field(default="/app/logs")
     artifacts_dir: str = Field(default="/app/artifacts")
+
+    @field_validator("scheduler_timezone")
+    @classmethod
+    def _validate_scheduler_timezone(cls, value: str) -> str:
+        """Ensure scheduler_timezone is a valid IANA timezone name."""
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(f"Invalid IANA timezone: {value!r}") from exc
+        return value
 
     @property
     def allowlist_symbols(self) -> list[str]:

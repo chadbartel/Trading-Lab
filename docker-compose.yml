@@ -6,6 +6,7 @@ services:
     cpus: 2.0
     mem_limit: 1g
     environment:
+      TZ: America/New_York
       POSTGRES_DB: trading_lab
       POSTGRES_USER: trading_lab
       POSTGRES_PASSWORD: ${TRADING_LAB_DB_PASSWORD:-trading_lab_timescale_2026}
@@ -35,6 +36,7 @@ services:
     ports:
       - "8085:8085"
     environment:
+      TZ: America/New_York
       DATABASE_URL: postgresql+psycopg://trading_lab:${TRADING_LAB_DB_PASSWORD:-trading_lab_timescale_2026}@trading-lab-db:5432/trading_lab
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-huihui_ai/qwen3-abliterated:8b-v2}
@@ -58,8 +60,9 @@ services:
       MAX_WEEKLY_WEIGHT_DELTA: ${MAX_WEEKLY_WEIGHT_DELTA:-0.10}
       SCHEDULER_ENABLED: "true"
       SCHEDULER_TIMEZONE: America/New_York
-      SCHEDULER_MARKET_CRON: "*/30 9-16 * * 1-5"
-      SCHEDULER_REFLECTION_CRON: "0 10 * * 6"
+      SCHEDULER_MARKET_CRON: "*/30 9-16 * * mon-fri"
+      SCHEDULER_REFLECTION_CRON: "0 10 * * sat"
+      REQUIRE_MARKET_OPEN: ${REQUIRE_MARKET_OPEN:-true}
       LOG_DIR: /app/logs
       ARTIFACTS_DIR: /app/artifacts
     volumes:
