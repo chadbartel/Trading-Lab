@@ -16,6 +16,7 @@ from trading_lab.quant.ports import (
     QuantSignalPort,
     RegimeClassifierPort,
     RepositoryMarketBarsAdapter,
+    deduplicate_daily_bars,
 )
 from trading_lab.quant.regime import RealizedVolRegimeClassifier
 from trading_lab.quant.schemas import (
@@ -104,4 +105,5 @@ __all__ = [
     "WeightClampResult",
     "WeightDriftClamper",
     "build_shadow_quant_observer",
+    "deduplicate_daily_bars",
 ]

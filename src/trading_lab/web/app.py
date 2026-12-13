@@ -24,6 +24,7 @@ from trading_lab.quant import (
     RealizedVolRegimeClassifier,
     VolatilityRegime,
     build_shadow_quant_observer,
+    deduplicate_daily_bars,
 )
 from trading_lab.risk.gate import DeterministicRiskGate
 from trading_lab.scheduler.runner import TradingScheduler
@@ -138,8 +139,12 @@ def _build_shadow_summary(
     if recent_evals:
         latest_regime = recent_evals[0].volatility_regime.value
     else:
-        proxy_bars = repo.get_bars(
+        raw_proxy_bars = repo.get_bars(
             cfg.benchmark_symbol.upper(),
+            limit=max(cfg.lookback_bars * 3, 270),
+        )
+        proxy_bars = deduplicate_daily_bars(
+            raw_proxy_bars,
             limit=max(cfg.lookback_bars, 90),
         )
         if proxy_bars:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -17,7 +18,7 @@ from tests.conftest import (
     make_thesis,
 )
 from trading_lab.analytics.quantitative import DeterministicQuantitativeAnalyzer
-from trading_lab.domain.models import RiskDecision, TradeAction
+from trading_lab.domain.models import Bar, PositionRecord, RiskDecision, TradeAction
 from trading_lab.execution.broker import VirtualLedgerBrokerExecutor
 from trading_lab.llm.ollama_engine import OllamaThesisEngine
 from trading_lab.providers.market_data import SyntheticMarketDataProvider
@@ -31,10 +32,12 @@ from trading_lab.quant import (
     QuantSignalPort,
     RealizedVolRegimeClassifier,
     RegimeClassifierPort,
+    RepositoryMarketBarsAdapter,
     ShadowQuantObserver,
     VolatilityRegime,
     VolatilityTargetPositionSizer,
     build_shadow_quant_observer,
+    deduplicate_daily_bars,
 )
 from trading_lab.risk.gate import DeterministicRiskGate
 from trading_lab.services.pipeline import TradingPipelineOrchestrator
@@ -381,7 +384,7 @@ def test_fastapi_quant_shadow_summary_endpoint_and_dashboard(test_client) -> Non
     assert dash.status_code == 200
     assert "Trading Lab — Autonomous Paper-Trading Dashboard" in dash.text
     assert 'data-trading-lab-health="ok"' in dash.text
-    assert "Quantitative Shadow Layer" in dash.text
+    assert "Quantitative Gate Layer" in dash.text
     assert "MODE: SHADOW" in dash.text
 
 
@@ -413,3 +416,272 @@ def test_shadow_observer_sell_and_rejected_paths(settings, repo, stub_bars_port)
     assert rec is not None
     assert rec.shadow_approved is True
     assert rec.shadow_notional == pytest.approx(3500.0)
+
+
+def test_deduplicate_daily_bars_filters_synthetic_and_same_day_duplicates(repo) -> None:
+    """Mixed synthetic_fallback + yahoo_chart rows must not distort realized volatility."""
+    base_day = datetime(2026, 9, 1, 14, 30, tzinfo=UTC)
+    yahoo_bars = [
+        Bar(
+            symbol="AAPL",
+            timestamp=base_day + timedelta(days=i),
+            open=270.0 + i * 0.2,
+            high=271.0 + i * 0.2,
+            low=269.0 + i * 0.2,
+            close=270.0 + i * 0.2,
+            volume=20_000_000.0,
+            source="yahoo_chart",
+        )
+        for i in range(65)
+    ]
+    # Interleave synthetic_fallback rows at 20:00 UTC with a completely different $225 price level.
+    synthetic_bars = [
+        Bar(
+            symbol="AAPL",
+            timestamp=base_day.replace(hour=20, minute=0) + timedelta(days=i),
+            open=225.0,
+            high=226.0,
+            low=224.0,
+            close=225.0,
+            volume=15_000_000.0,
+            source="synthetic_fallback",
+        )
+        for i in range(65)
+    ]
+    # Also add an intraday yahoo duplicate on the final day with a later timestamp.
+    intraday_update = yahoo_bars[-1].model_copy(
+        update={
+            "timestamp": yahoo_bars[-1].timestamp.replace(hour=19, minute=45),
+            "close": 283.5,
+        }
+    )
+
+    repo.upsert_bars([*yahoo_bars, *synthetic_bars, intraday_update])
+    adapter = RepositoryMarketBarsAdapter(repo)
+    cleaned = adapter.get_recent_bars("AAPL", limit=90)
+
+    assert len(cleaned) == 65
+    assert all(b.source == "yahoo_chart" for b in cleaned)
+    assert cleaned[-1].close == pytest.approx(283.5)
+
+    # Volatility must stay realistic (< 0.20), not 600%+ from $270<->$225 zig-zags.
+    assessment = RealizedVolRegimeClassifier().classify(cleaned)
+    assert assessment.realized_vol_20d < 0.25
+
+    # Offline fallback: if only synthetic_fallback bars exist, they are preserved.
+    only_synth = deduplicate_daily_bars(synthetic_bars, limit=60)
+    assert len(only_synth) == 60
+    assert all(b.source == "synthetic_fallback" for b in only_synth)
+
+
+@pytest.mark.asyncio
+async def test_active_quant_gate_blocks_buy_in_stress_but_allows_sell(
+    settings,
+    repo,
+    black_swan_bars,
+) -> None:
+    """Active mode blocks new BUYs during STRESS while still allowing risk-reducing SELLs."""
+    active_settings = settings.model_copy(
+        update={
+            "quant_gate_mode": "active",
+            "ticker_allowlist": "AAPL,MSFT,SPY",
+        }
+    )
+    # Pre-seed an open MSFT position so SELL is approved by RiskGate.
+    repo.upsert_position(
+        PositionRecord(
+            symbol="MSFT",
+            quantity=10.0,
+            avg_entry_price=400.0,
+            market_price=410.0,
+            stop_loss_price=388.0,
+        )
+    )
+
+    def chat_handler(body: dict[str, Any]) -> httpx.Response:
+        sym = json.loads(body["messages"][-1]["content"]).get("symbol", "AAPL")
+        if sym == "AAPL":
+            payload = {
+                "action": "BUY",
+                "confidence": 0.85,
+                "sentiment_score": 0.7,
+                "target_position_pct": 0.04,
+                "stop_loss_pct": 0.03,
+                "catalyst_summary": "Bullish catalyst.",
+                "rationale": "Should be blocked by active quant gate in STRESS.",
+            }
+        elif sym == "MSFT":
+            payload = {
+                "action": "SELL",
+                "confidence": 0.85,
+                "sentiment_score": -0.5,
+                "target_position_pct": 0.0,
+                "stop_loss_pct": 0.03,
+                "catalyst_summary": "Exit signal.",
+                "rationale": "Risk-reducing exit must succeed in STRESS.",
+            }
+        else:
+            payload = {
+                "action": "HOLD",
+                "confidence": 0.5,
+                "sentiment_score": 0.0,
+                "target_position_pct": 0.0,
+                "stop_loss_pct": 0.03,
+                "catalyst_summary": "Hold.",
+                "rationale": "Hold.",
+            }
+        return httpx.Response(
+            200,
+            json={"message": {"role": "assistant", "content": json.dumps(payload)}},
+        )
+
+    llm = OllamaThesisEngine(
+        base_url=active_settings.ollama_base_url,
+        model=active_settings.ollama_model,
+        transport=make_mock_ollama_transport(chat_handler),
+    )
+    broker = VirtualLedgerBrokerExecutor(
+        repository=repo,
+        initial_cash=active_settings.initial_cash,
+        paper_only=active_settings.paper_only,
+    )
+    spy_stress = [b.model_copy(update={"symbol": "SPY"}) for b in black_swan_bars]
+    msft_bars = [b.model_copy(update={"symbol": "MSFT"}) for b in black_swan_bars]
+    stress_port = StubMarketBarsPort(
+        {"AAPL": black_swan_bars, "MSFT": msft_bars, "SPY": spy_stress}
+    )
+    observer = build_shadow_quant_observer(
+        settings=active_settings,
+        repository=repo,
+        bars_port=stress_port,
+    )
+    orchestrator = TradingPipelineOrchestrator(
+        settings=active_settings,
+        market_data=SyntheticMarketDataProvider(),
+        news_provider=SyntheticNewsProvider(),
+        quant_analyzer=DeterministicQuantitativeAnalyzer(),
+        llm_engine=llm,
+        risk_gate=DeterministicRiskGate(active_settings),
+        broker=broker,
+        repository=repo,
+        reflection_service=WeeklyReflectionService(
+            settings=active_settings,
+            repository=repo,
+            llm_engine=llm,
+        ),
+        shadow_observer=observer,
+    )
+
+    summary = await orchestrator.run_trading_cycle()
+    # AAPL BUY blocked by active quant gate; MSFT SELL executed cleanly.
+    assert summary.decisions_approved == 1
+    assert summary.decisions_rejected == 1
+    assert summary.orders_executed == 1
+    assert repo.get_position("AAPL") is None
+    assert repo.get_position("MSFT") is None
+
+    decisions = {d.symbol: d for d in repo.list_risk_decisions(limit=10)}
+    assert decisions["AAPL"].approved is False
+    assert decisions["AAPL"].rule_code == "RULE_QUANT_GATE_BLOCKED"
+    assert decisions["MSFT"].approved is True
+
+    shadow_rows = {s.symbol: s for s in repo.list_shadow_evaluations(limit=10)}
+    assert shadow_rows["AAPL"].gate_mode == "active"
+    assert shadow_rows["AAPL"].live_approved is True
+    assert shadow_rows["AAPL"].shadow_approved is False
+
+
+@pytest.mark.asyncio
+async def test_active_quant_gate_scales_down_buy_notional_and_preserves_stop_loss(
+    settings,
+    repo,
+    trending_up_bars,
+    elevated_vol_bars,
+) -> None:
+    """In ELEVATED_VOL active mode scales BUY notional down without weakening RiskGate."""
+    active_settings = settings.model_copy(
+        update={
+            "quant_gate_mode": "active",
+            "ticker_allowlist": "AAPL,SPY",
+        }
+    )
+
+    def buy_handler(body: dict[str, Any]) -> httpx.Response:
+        sym = json.loads(body["messages"][-1]["content"]).get("symbol", "AAPL")
+        payload = (
+            {
+                "action": "BUY",
+                "confidence": 0.85,
+                "sentiment_score": 0.7,
+                "target_position_pct": 0.05,  # $5,000 requested (at RiskGate 5% max cap)
+                "stop_loss_pct": 0.03,
+                "catalyst_summary": "Strong momentum.",
+                "rationale": "Active quant sizer should trim size in ELEVATED_VOL.",
+            }
+            if sym == "AAPL"
+            else {
+                "action": "HOLD",
+                "confidence": 0.5,
+                "sentiment_score": 0.0,
+                "target_position_pct": 0.0,
+                "stop_loss_pct": 0.03,
+                "catalyst_summary": "Hold.",
+                "rationale": "Hold.",
+            }
+        )
+        return httpx.Response(
+            200,
+            json={"message": {"role": "assistant", "content": json.dumps(payload)}},
+        )
+
+    llm = OllamaThesisEngine(
+        base_url=active_settings.ollama_base_url,
+        model=active_settings.ollama_model,
+        transport=make_mock_ollama_transport(buy_handler),
+    )
+    broker = VirtualLedgerBrokerExecutor(
+        repository=repo,
+        initial_cash=active_settings.initial_cash,
+        paper_only=active_settings.paper_only,
+    )
+    # AAPL trending up (positive composite score) while SPY is in ELEVATED_VOL (0.6x regime mult).
+    spy_elevated = [b.model_copy(update={"symbol": "SPY"}) for b in elevated_vol_bars]
+    bars_port = StubMarketBarsPort({"AAPL": trending_up_bars, "SPY": spy_elevated})
+    observer = build_shadow_quant_observer(
+        settings=active_settings,
+        repository=repo,
+        bars_port=bars_port,
+    )
+    orchestrator = TradingPipelineOrchestrator(
+        settings=active_settings,
+        market_data=SyntheticMarketDataProvider(),
+        news_provider=SyntheticNewsProvider(),
+        quant_analyzer=DeterministicQuantitativeAnalyzer(),
+        llm_engine=llm,
+        risk_gate=DeterministicRiskGate(active_settings),
+        broker=broker,
+        repository=repo,
+        reflection_service=WeeklyReflectionService(
+            settings=active_settings,
+            repository=repo,
+            llm_engine=llm,
+        ),
+        shadow_observer=observer,
+    )
+
+    summary = await orchestrator.run_trading_cycle()
+    assert summary.decisions_approved == 1
+    assert summary.orders_executed == 1
+
+    decisions = {d.symbol: d for d in repo.list_risk_decisions(limit=10)}
+    aapl_dec = decisions["AAPL"]
+    assert aapl_dec.approved is True
+    assert aapl_dec.rule_code == "APPROVED_QUANT_SIZED"
+    # Scaled down from $5,000 (5% equity) to ~0.6x in ELEVATED_VOL.
+    assert 0.0 < aapl_dec.requested_notional < 4500.0
+    assert aapl_dec.approved_stop_loss_price is not None
+
+    executions = repo.list_executions(limit=5)
+    assert len(executions) == 1
+    assert executions[0].notional == pytest.approx(aapl_dec.requested_notional, rel=1e-3)
+    assert executions[0].stop_loss_price == pytest.approx(aapl_dec.approved_stop_loss_price)
