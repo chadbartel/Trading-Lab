@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from trading_lab.domain.models import (
     HeuristicWeights,
     NewsArticle,
     PortfolioSnapshot,
+    RiskDecision,
     TechnicalIndicators,
     TradeAction,
     TradeThesis,
@@ -27,6 +29,7 @@ from trading_lab.llm.ollama_engine import OllamaThesisEngine
 from trading_lab.persistence.repository import TimescaleTradeLedgerRepository
 from trading_lab.providers.market_data import SyntheticMarketDataProvider
 from trading_lab.providers.news import SyntheticNewsProvider
+from trading_lab.quant import OhlcvBar, build_shadow_quant_observer
 from trading_lab.risk.gate import DeterministicRiskGate
 from trading_lab.services.pipeline import TradingPipelineOrchestrator
 from trading_lab.services.reflection import WeeklyReflectionService
@@ -60,6 +63,164 @@ def make_bars(
             )
         )
     return bars
+
+
+def make_bars_from_returns(
+    symbol: str,
+    daily_returns: Sequence[float],
+    *,
+    start_price: float = 100.0,
+    spread_pct: float = 0.005,
+    start_dt: datetime | None = None,
+) -> list[Bar]:
+    """Generate deterministic OHLCV bars from a sequence of simple daily returns."""
+    closes = [float(start_price)]
+    for ret in daily_returns:
+        closes.append(max(1.0, closes[-1] * (1.0 + float(ret))))
+    return make_bars(symbol, closes, spread_pct=spread_pct, start_dt=start_dt)
+
+
+class StubMarketBarsPort:
+    """In-memory stub implementing MarketBarsPort for deterministic unit tests."""
+
+    def __init__(self, bars_by_symbol: dict[str, list[OhlcvBar]]) -> None:
+        self._bars = {k.upper(): list(v) for k, v in bars_by_symbol.items()}
+
+    def get_recent_bars(self, symbol: str, limit: int = 90) -> Sequence[OhlcvBar]:
+        return self._bars.get(symbol.upper(), [])[-limit:]
+
+
+class FailingMarketBarsPort:
+    """Stub MarketBarsPort that always raises to test non-blocking shadow isolation."""
+
+    def __init__(self, error_message: str = "Simulated market data outage") -> None:
+        self._error_message = error_message
+
+    def get_recent_bars(self, symbol: str, limit: int = 90) -> Sequence[OhlcvBar]:
+        raise RuntimeError(f"{self._error_message} ({symbol})")
+
+
+@pytest.fixture()
+def calm_bars() -> list[Bar]:
+    """90-day steady low-volatility series (~0.4% alternating daily moves)."""
+    pattern = [0.004, -0.003, 0.0035, -0.0025]
+    returns = [pattern[i % len(pattern)] for i in range(89)]
+    return make_bars_from_returns("AAPL", returns, start_price=200.0, spread_pct=0.004)
+
+
+@pytest.fixture()
+def elevated_vol_bars() -> list[Bar]:
+    """90-day series: 69 calm baseline days (0.5%) followed by 20 elevated days (~0.75%)."""
+    baseline = [0.005 if i % 2 == 0 else -0.005 for i in range(69)]
+    elevated = [0.0075 if i % 2 == 0 else -0.0075 for i in range(20)]
+    return make_bars_from_returns(
+        "AAPL",
+        baseline + elevated,
+        start_price=200.0,
+        spread_pct=0.012,
+    )
+
+
+@pytest.fixture()
+def stress_vol_bars() -> list[Bar]:
+    """90-day series: 69 calm baseline days (0.5%) followed by 20 high-vol days (1.5%)."""
+    baseline = [0.005 if i % 2 == 0 else -0.005 for i in range(69)]
+    stress = [0.015 if i % 2 == 0 else -0.015 for i in range(20)]
+    return make_bars_from_returns(
+        "AAPL",
+        baseline + stress,
+        start_price=200.0,
+        spread_pct=0.03,
+    )
+
+
+@pytest.fixture()
+def black_swan_bars() -> list[Bar]:
+    """90-day calm series ending with an exogenous -8% single-day black-swan shock."""
+    calm = [0.004 if i % 2 == 0 else -0.004 for i in range(88)]
+    return make_bars_from_returns(
+        "AAPL",
+        [*calm, -0.08],
+        start_price=200.0,
+        spread_pct=0.005,
+    )
+
+
+@pytest.fixture()
+def trending_up_bars() -> list[Bar]:
+    """80-day steady uptrend series."""
+    closes = [100.0 * (1.004**i) for i in range(80)]
+    return make_bars("AAPL", closes, spread_pct=0.006)
+
+
+@pytest.fixture()
+def trending_down_bars() -> list[Bar]:
+    """80-day steady downtrend series."""
+    closes = [200.0 * (0.995**i) for i in range(80)]
+    return make_bars("AAPL", closes, spread_pct=0.006)
+
+
+@pytest.fixture()
+def overbought_bars() -> list[Bar]:
+    """60-day range-bound series ending with an overextended +10% spike above 20d SMA."""
+    closes = [100.0 + (0.5 if i % 2 == 0 else -0.5) for i in range(59)]
+    closes.append(112.0)
+    return make_bars("AAPL", closes, spread_pct=0.005)
+
+
+@pytest.fixture()
+def oversold_bars() -> list[Bar]:
+    """60-day range-bound series ending with an overextended -10% drop below 20d SMA."""
+    closes = [100.0 + (0.5 if i % 2 == 0 else -0.5) for i in range(59)]
+    closes.append(88.0)
+    return make_bars("AAPL", closes, spread_pct=0.005)
+
+
+@pytest.fixture()
+def stub_bars_port(calm_bars: list[Bar]) -> StubMarketBarsPort:
+    """Stub MarketBarsPort populated with calm AAPL and SPY series."""
+    spy_bars = [b.model_copy(update={"symbol": "SPY"}) for b in calm_bars]
+    return StubMarketBarsPort({"AAPL": calm_bars, "SPY": spy_bars})
+
+
+@pytest.fixture()
+def failing_bars_port() -> FailingMarketBarsPort:
+    """Stub MarketBarsPort that always raises RuntimeError."""
+    return FailingMarketBarsPort()
+
+
+@pytest.fixture()
+def sample_buy_thesis() -> TradeThesis:
+    return make_thesis(symbol="AAPL", action=TradeAction.BUY, confidence=0.82)
+
+
+@pytest.fixture()
+def sample_approved_buy_decision(sample_buy_thesis: TradeThesis) -> RiskDecision:
+    return RiskDecision(
+        thesis_id=sample_buy_thesis.id,
+        symbol="AAPL",
+        requested_action=TradeAction.BUY,
+        approved=True,
+        rule_code="APPROVED",
+        reason="Approved BUY 20.0000 AAPL (~$4,000.00) with mandatory stop-loss.",
+        requested_notional=4000.0,
+        approved_quantity=20.0,
+        approved_stop_loss_price=194.0,
+        portfolio_equity=100000.0,
+        daily_drawdown_pct=0.0,
+    )
+
+
+@pytest.fixture()
+def extreme_conservative_weight_proposal() -> dict[str, float]:
+    """Simulated panicked qwen3 weekly reflection proposal slashing risk signals."""
+    return {
+        "momentum_weight": 0.01,
+        "trend_weight": 0.02,
+        "mean_reversion_weight": 0.05,
+        "news_sentiment_weight": 0.02,
+        "volatility_penalty_weight": 0.90,
+    }
 
 
 @pytest.fixture()
@@ -267,6 +428,7 @@ def test_client(
         paper_only=settings.paper_only,
     )
     reflection = WeeklyReflectionService(settings=settings, repository=repo, llm_engine=llm)
+    shadow_observer = build_shadow_quant_observer(settings=settings, repository=repo)
     orchestrator = TradingPipelineOrchestrator(
         settings=settings,
         market_data=SyntheticMarketDataProvider(),
@@ -277,6 +439,7 @@ def test_client(
         broker=broker,
         repository=repo,
         reflection_service=reflection,
+        shadow_observer=shadow_observer,
     )
     app = create_app(
         settings=settings,

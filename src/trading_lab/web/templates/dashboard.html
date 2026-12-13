@@ -428,6 +428,69 @@
         {% endif %}
       </section>
 
+      <section class="card" id="quant-shadow-panel">
+        <h2>
+          Quantitative Shadow Layer &amp; Outlier Guardrails
+          <span>
+            <span class="badge badge-info">MODE: {{ shadow_summary.quant_gate_mode | upper }}</span>
+            <span class="badge {{ 'badge-ok' if shadow_summary.latest_volatility_regime == 'NORMAL' else ('badge-warn' if shadow_summary.latest_volatility_regime == 'ELEVATED_VOL' else 'badge-err') }}">
+              REGIME: {{ shadow_summary.latest_volatility_regime }}
+            </span>
+          </span>
+        </h2>
+        <div class="kpi-sub" style="margin-bottom: 12px;">
+          Target Annual Vol: <code>{{ "{:.0f}%".format(shadow_summary.config.target_annual_vol * 100) }}</code> &bull;
+          Outlier Threshold: <code>{{ "{:.1f}σ".format(shadow_summary.config.outlier_sigma_threshold) }}</code> &bull;
+          Max Weekly Weight Delta: <code>±{{ "{:.0f}%".format(shadow_summary.config.max_weekly_weight_delta * 100) }}</code> &bull;
+          Reflection Outliers Flagged: <strong>{{ shadow_summary.reflection_guardrails.outlier_events_count }}</strong> &bull;
+          Clamped Weight Updates: <strong>{{ shadow_summary.reflection_guardrails.clamped_weight_updates_count }}</strong>
+        </div>
+        {% if shadow_evaluations %}
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Evaluated (UTC)</th>
+                <th>Symbol</th>
+                <th>Live qwen3</th>
+                <th>Shadow Quant</th>
+                <th>Regime</th>
+                <th>Composite Score</th>
+                <th>Live vs. Shadow Notional</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for se in shadow_evaluations %}
+              <tr>
+                <td>{{ se.evaluated_at.strftime('%Y-%m-%d %H:%M') }}</td>
+                <td><strong>{{ se.symbol }}</strong></td>
+                <td>
+                  <span class="badge {{ 'badge-ok' if se.live_approved else 'badge-muted' }}">
+                    {{ se.live_action }} ({{ "APPROVED" if se.live_approved else "NO EXEC" }})
+                  </span>
+                </td>
+                <td>
+                  <span class="badge {{ 'badge-ok' if se.shadow_approved else 'badge-warn' }}">
+                    {{ "APPROVED" if se.shadow_approved else "BLOCKED/HOLD" }}
+                  </span>
+                </td>
+                <td>
+                  <span class="badge {{ 'badge-ok' if se.volatility_regime == 'NORMAL' else ('badge-warn' if se.volatility_regime == 'ELEVATED_VOL' else 'badge-err') }}">
+                    {{ se.volatility_regime }}
+                  </span>
+                </td>
+                <td>{{ "{:+.2f}".format(se.composite_score) }}</td>
+                <td>${{ "{:,.2f}".format(se.live_notional) }} &rarr; ${{ "{:,.2f}".format(se.shadow_notional) }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% else %}
+        <div class="empty">No shadow quant evaluations recorded yet. Run a trading cycle to observe live vs. shadow quant verdicts.</div>
+        {% endif %}
+      </section>
+
       <section class="card">
         <h2>Risk Gate Audit &amp; Rejections ({{ decisions | length }})</h2>
         {% if decisions %}

@@ -19,6 +19,10 @@ from trading_lab.domain.models import (
     TechnicalIndicators,
     TradeThesis,
 )
+from trading_lab.quant.schemas import (
+    ReflectionGuardrailAudit,
+    ShadowEvaluationRecord,
+)
 
 
 class MarketDataProvider(ABC):
@@ -219,6 +223,24 @@ class TradeLedgerRepository(ABC):
     @abstractmethod
     def list_scheduler_runs(self, limit: int = 30) -> list[SchedulerRunRecord]:
         """Return most recent SchedulerRunRecords descending by started_at."""
+
+    @abstractmethod
+    def save_shadow_evaluation(self, record: ShadowEvaluationRecord) -> None:
+        """Persist a non-blocking shadow quant evaluation record."""
+
+    @abstractmethod
+    def list_shadow_evaluations(self, limit: int = 50) -> list[ShadowEvaluationRecord]:
+        """Return most recent ShadowEvaluationRecords descending by evaluated_at."""
+
+    @abstractmethod
+    def save_reflection_guardrail_audit(self, audit: ReflectionGuardrailAudit) -> None:
+        """Persist outlier/clamping guardrail audit stats for a weekly reflection."""
+
+    @abstractmethod
+    def list_reflection_guardrail_audits(
+        self, limit: int = 20
+    ) -> list[ReflectionGuardrailAudit]:
+        """Return most recent ReflectionGuardrailAudits descending by created_at."""
 
 
 class ReflectionService(ABC):

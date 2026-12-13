@@ -288,6 +288,10 @@ class ReflectionReport(BaseModel):
     artifact_path: str | None = None
     model_name: str
     fallback_used: bool = False
+    winsorized_return_pct: float | None = None
+    outlier_events_count: int = 0
+    clamped_weights_count: int = 0
+    clamped_weight_keys: list[str] = Field(default_factory=list)
 
 
 class SchedulerRunRecord(BaseModel):

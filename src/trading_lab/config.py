@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -45,6 +47,13 @@ class TradingLabSettings(BaseSettings):
     min_confidence: float = Field(default=0.55, ge=0.0, le=1.0)
     daily_drawdown_limit_pct: float = Field(default=0.03, gt=0.0, lt=1.0)
     initial_cash: float = Field(default=100000.0, gt=0.0)
+
+    # Quantitative shadow layer & weekly reflection outlier guardrails
+    quant_gate_mode: Literal["shadow", "active"] = Field(default="shadow")
+    quant_target_annual_vol: float = Field(default=0.15, gt=0.0, le=2.0)
+    quant_risk_per_trade: float = Field(default=0.01, gt=0.0, le=0.25)
+    outlier_sigma_threshold: float = Field(default=3.0, gt=0.0, le=20.0)
+    max_weekly_weight_delta: float = Field(default=0.10, gt=0.0, le=0.65)
 
     # Scheduler
     scheduler_enabled: bool = Field(default=True)

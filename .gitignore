@@ -30,6 +30,7 @@ artifacts/
 # Local secrets
 .env
 .env.*
+!.env.example
 .vault_pass
 *.key
 *.pem

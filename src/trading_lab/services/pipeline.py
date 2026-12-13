@@ -24,6 +24,7 @@ from trading_lab.interfaces.contracts import (
     RiskGate,
     TradeLedgerRepository,
 )
+from trading_lab.quant.shadow import ShadowQuantObserver
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,7 @@ class TradingPipelineOrchestrator:
         broker: BrokerExecutor,
         repository: TradeLedgerRepository,
         reflection_service: ReflectionService,
+        shadow_observer: ShadowQuantObserver | None = None,
     ) -> None:
         self._settings = settings
         self._market_data = market_data
@@ -53,6 +55,7 @@ class TradingPipelineOrchestrator:
         self._broker = broker
         self._repo = repository
         self._reflection = reflection_service
+        self._shadow_observer = shadow_observer
         self._lock = asyncio.Lock()
 
     async def run_trading_cycle(self) -> CycleSummary:
@@ -128,6 +131,22 @@ class TradingPipelineOrchestrator:
                 broker_mode=self._broker.mode,
             )
             self._repo.save_risk_decision(decision)
+
+            # Non-blocking shadow quant evaluation right after qwen3 + RiskGate decision.
+            if self._shadow_observer is not None:
+                try:
+                    self._shadow_observer.observe(
+                        thesis=thesis,
+                        decision=decision,
+                        equity=current_snapshot.equity,
+                        price=indicators.latest_close,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Non-blocking shadow observer error for %s: %s",
+                        symbol,
+                        exc,
+                    )
 
             if decision.approved:
                 decisions_approved += 1
