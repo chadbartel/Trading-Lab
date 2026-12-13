@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -11,9 +12,20 @@ from apscheduler.triggers.cron import CronTrigger
 from trading_lab.config import TradingLabSettings
 from trading_lab.domain.models import SchedulerRunRecord, utc_now
 from trading_lab.interfaces.contracts import TradeLedgerRepository
+from trading_lab.scheduler.market_clock import MARKET_TIMEZONE, resolve_market_timezone
 from trading_lab.services.pipeline import TradingPipelineOrchestrator
 
 logger = logging.getLogger(__name__)
+
+
+def build_cron_trigger(
+    cron_expr: str,
+    *,
+    timezone: str | ZoneInfo = MARKET_TIMEZONE,
+) -> CronTrigger:
+    """Construct a CronTrigger pinned to an explicit ZoneInfo (default America/New_York)."""
+    tz = timezone if isinstance(timezone, ZoneInfo) else resolve_market_timezone(timezone)
+    return CronTrigger.from_crontab(cron_expr, timezone=tz)
 
 
 class TradingScheduler:
@@ -41,12 +53,13 @@ class TradingScheduler:
         if self._scheduler and self._scheduler.running:
             return
 
-        scheduler = AsyncIOScheduler(timezone=self._settings.scheduler_timezone)
+        market_tz = resolve_market_timezone(self._settings.scheduler_timezone)
+        scheduler = AsyncIOScheduler(timezone=market_tz)
         scheduler.add_job(
             self.run_market_job,
-            trigger=CronTrigger.from_crontab(
+            trigger=build_cron_trigger(
                 self._settings.scheduler_market_cron,
-                timezone=self._settings.scheduler_timezone,
+                timezone=market_tz,
             ),
             id=self.MARKET_JOB_ID,
             name="Weekday Market-Hours Trading Cycle",
@@ -56,9 +69,9 @@ class TradingScheduler:
         )
         scheduler.add_job(
             self.run_reflection_job,
-            trigger=CronTrigger.from_crontab(
+            trigger=build_cron_trigger(
                 self._settings.scheduler_reflection_cron,
-                timezone=self._settings.scheduler_timezone,
+                timezone=market_tz,
             ),
             id=self.REFLECTION_JOB_ID,
             name="Weekend Strategy Reflection & Weight Tuning",
@@ -87,12 +100,27 @@ class TradingScheduler:
         try:
             summary = await self._orchestrator.run_trading_cycle()
             run.finished_at = utc_now()
-            run.status = "success"
-            run.summary = (
-                f"Processed {len(summary.symbols_processed)} symbols, "
-                f"{summary.orders_executed} executed, "
-                f"{summary.decisions_rejected} rejected; equity=${summary.snapshot.equity:,.2f}"
-            )
+            if summary.skipped:
+                next_open_str = (
+                    summary.next_open.isoformat() if summary.next_open is not None else "unknown"
+                )
+                run.status = "skipped"
+                run.summary = (
+                    f"Skipped market cycle ({summary.skip_reason or 'market_closed'}); "
+                    f"next_open={next_open_str}"
+                )
+            else:
+                equity_str = (
+                    f"${summary.snapshot.equity:,.2f}"
+                    if summary.snapshot is not None
+                    else "n/a"
+                )
+                run.status = "success"
+                run.summary = (
+                    f"Processed {len(summary.symbols_processed)} symbols, "
+                    f"{summary.orders_executed} executed, "
+                    f"{summary.decisions_rejected} rejected; equity={equity_str}"
+                )
             self._repo.record_scheduler_run(run)
         except Exception as exc:
             logger.exception("Scheduled market trading cycle failed: %s", exc)
@@ -140,5 +168,6 @@ class TradingScheduler:
             "timezone": self._settings.scheduler_timezone,
             "market_cron": self._settings.scheduler_market_cron,
             "reflection_cron": self._settings.scheduler_reflection_cron,
+            "require_market_open": self._settings.require_market_open,
             "jobs": jobs_info,
         }

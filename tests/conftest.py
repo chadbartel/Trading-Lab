@@ -7,9 +7,11 @@ from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from apscheduler.triggers.cron import CronTrigger
 from fastapi.testclient import TestClient
 
 from trading_lab.analytics.quantitative import DeterministicQuantitativeAnalyzer
@@ -31,6 +33,12 @@ from trading_lab.providers.market_data import SyntheticMarketDataProvider
 from trading_lab.providers.news import SyntheticNewsProvider
 from trading_lab.quant import OhlcvBar, build_shadow_quant_observer
 from trading_lab.risk.gate import DeterministicRiskGate
+from trading_lab.scheduler.market_clock import (
+    MARKET_TIMEZONE,
+    MarketClockGate,
+    MarketClockStatus,
+)
+from trading_lab.scheduler.runner import build_cron_trigger
 from trading_lab.services.pipeline import TradingPipelineOrchestrator
 from trading_lab.services.reflection import WeeklyReflectionService
 from trading_lab.web.app import create_app
@@ -98,6 +106,102 @@ class FailingMarketBarsPort:
 
     def get_recent_bars(self, symbol: str, limit: int = 90) -> Sequence[OhlcvBar]:
         raise RuntimeError(f"{self._error_message} ({symbol})")
+
+
+class StubMarketClockPort:
+    """In-memory stub implementing MarketClockPort for deterministic clock-gate tests."""
+
+    def __init__(self, status: MarketClockStatus) -> None:
+        self._status = status
+        self.call_count = 0
+
+    def get_clock(self) -> MarketClockStatus:
+        self.call_count += 1
+        return self._status
+
+
+class FailingMarketClockPort:
+    """Stub MarketClockPort that raises a transient error to test fail-closed behavior."""
+
+    def __init__(self, exc: Exception | None = None) -> None:
+        self._exc = exc or ConnectionError("Simulated Alpaca /v2/clock timeout")
+        self.call_count = 0
+
+    def get_clock(self) -> MarketClockStatus:
+        self.call_count += 1
+        raise self._exc
+
+
+@pytest.fixture()
+def market_timezone() -> ZoneInfo:
+    """Authoritative US equity market timezone (America/New_York)."""
+    return MARKET_TIMEZONE
+
+
+@pytest.fixture()
+def est_week_datetimes(market_timezone: ZoneInfo) -> dict[str, datetime]:
+    """Frozen Monday-Sunday 10:00 AM datetimes during EST (UTC-5, Jan 2026)."""
+    monday = datetime(2026, 1, 5, 10, 0, tzinfo=market_timezone)
+    names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    return {name: monday + timedelta(days=offset) for offset, name in enumerate(names)}
+
+
+@pytest.fixture()
+def edt_week_datetimes(market_timezone: ZoneInfo) -> dict[str, datetime]:
+    """Frozen Monday-Sunday 10:00 AM datetimes during EDT (UTC-4, Jul 2026)."""
+    monday = datetime(2026, 7, 6, 10, 0, tzinfo=market_timezone)
+    names = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    return {name: monday + timedelta(days=offset) for offset, name in enumerate(names)}
+
+
+@pytest.fixture()
+def open_market_clock_port(market_timezone: ZoneInfo) -> StubMarketClockPort:
+    """Fake MarketClockPort reporting an open regular US equity session."""
+    return StubMarketClockPort(
+        MarketClockStatus(
+            is_open=True,
+            timestamp=datetime(2026, 1, 5, 10, 30, tzinfo=market_timezone),
+            next_open=datetime(2026, 1, 6, 9, 30, tzinfo=market_timezone),
+            next_close=datetime(2026, 1, 5, 16, 0, tzinfo=market_timezone),
+        )
+    )
+
+
+@pytest.fixture()
+def closed_market_clock_port(market_timezone: ZoneInfo) -> StubMarketClockPort:
+    """Fake MarketClockPort reporting a closed US market holiday/weekend."""
+    return StubMarketClockPort(
+        MarketClockStatus(
+            is_open=False,
+            timestamp=datetime(2026, 1, 19, 10, 30, tzinfo=market_timezone),
+            next_open=datetime(2026, 1, 20, 9, 30, tzinfo=market_timezone),
+            next_close=datetime(2026, 1, 20, 16, 0, tzinfo=market_timezone),
+        )
+    )
+
+
+@pytest.fixture()
+def failing_market_clock_port() -> FailingMarketClockPort:
+    """Fake MarketClockPort raising a transient network error."""
+    return FailingMarketClockPort()
+
+
+@pytest.fixture()
+def market_cron_trigger(
+    settings: TradingLabSettings,
+    market_timezone: ZoneInfo,
+) -> CronTrigger:
+    """Configured weekday market-hours APScheduler CronTrigger in America/New_York."""
+    return build_cron_trigger(settings.scheduler_market_cron, timezone=market_timezone)
+
+
+@pytest.fixture()
+def reflection_cron_trigger(
+    settings: TradingLabSettings,
+    market_timezone: ZoneInfo,
+) -> CronTrigger:
+    """Configured weekend reflection APScheduler CronTrigger in America/New_York."""
+    return build_cron_trigger(settings.scheduler_reflection_cron, timezone=market_timezone)
 
 
 @pytest.fixture()
@@ -359,6 +463,7 @@ def make_mock_ollama_transport(
 def test_client(
     settings: TradingLabSettings,
     repo: TimescaleTradeLedgerRepository,
+    open_market_clock_port: StubMarketClockPort,
 ):
     """FastAPI TestClient wired to synthetic providers and a deterministic mock Ollama."""
 
@@ -429,6 +534,10 @@ def test_client(
     )
     reflection = WeeklyReflectionService(settings=settings, repository=repo, llm_engine=llm)
     shadow_observer = build_shadow_quant_observer(settings=settings, repository=repo)
+    market_clock_gate = MarketClockGate(
+        clock_port=open_market_clock_port,
+        require_market_open=settings.require_market_open,
+    )
     orchestrator = TradingPipelineOrchestrator(
         settings=settings,
         market_data=SyntheticMarketDataProvider(),
@@ -440,6 +549,7 @@ def test_client(
         repository=repo,
         reflection_service=reflection,
         shadow_observer=shadow_observer,
+        market_clock_gate=market_clock_gate,
     )
     app = create_app(
         settings=settings,

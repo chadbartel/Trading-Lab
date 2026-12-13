@@ -24,6 +24,28 @@ from trading_lab.risk.gate import (
 logger = logging.getLogger(__name__)
 
 
+def build_alpaca_trading_client(settings: TradingLabSettings):
+    """Instantiate an alpaca-py TradingClient with strict paper-only URL assertions."""
+    from alpaca.trading.client import TradingClient
+
+    violation = validate_paper_only_config(settings, "alpaca_paper")
+    if violation:
+        raise PaperOnlyViolationError(violation)
+
+    client = TradingClient(
+        api_key=settings.alpaca_api_key,
+        secret_key=settings.alpaca_secret_key,
+        paper=True,
+        url_override=settings.alpaca_paper_base_url,
+    )
+    base_url = str(getattr(client, "_base_url", settings.alpaca_paper_base_url))
+    if not is_valid_alpaca_paper_url(base_url):
+        raise PaperOnlyViolationError(
+            f"TradingClient resolved non-paper endpoint {base_url!r}; aborting."
+        )
+    return client
+
+
 class AlpacaPaperBrokerExecutor(BrokerExecutor):
     """Executes paper orders via alpaca-py TradingClient with strict paper-only assertions."""
 
@@ -38,24 +60,7 @@ class AlpacaPaperBrokerExecutor(BrokerExecutor):
         return "alpaca_paper"
 
     def _build_client(self):
-        from alpaca.trading.client import TradingClient
-
-        violation = validate_paper_only_config(self._settings, "alpaca_paper")
-        if violation:
-            raise PaperOnlyViolationError(violation)
-
-        client = TradingClient(
-            api_key=self._settings.alpaca_api_key,
-            secret_key=self._settings.alpaca_secret_key,
-            paper=True,
-            url_override=self._settings.alpaca_paper_base_url,
-        )
-        base_url = str(getattr(client, "_base_url", self._settings.alpaca_paper_base_url))
-        if not is_valid_alpaca_paper_url(base_url):
-            raise PaperOnlyViolationError(
-                f"TradingClient resolved non-paper endpoint {base_url!r}; aborting."
-            )
-        return client
+        return build_alpaca_trading_client(self._settings)
 
     def _submit_sync(self, order: OrderRequest) -> OrderExecution:
         from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
