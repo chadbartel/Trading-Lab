@@ -32,6 +32,7 @@ from trading_lab.scheduler.market_clock import MarketClockGate, build_market_clo
 from trading_lab.scheduler.runner import TradingScheduler
 from trading_lab.services.pipeline import TradingPipelineOrchestrator
 from trading_lab.services.reflection import WeeklyReflectionService
+from trading_lab.web.auth import DashboardBasicAuthMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -252,6 +253,13 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    if cfg.dashboard_auth_active:
+        app.add_middleware(
+            DashboardBasicAuthMiddleware,
+            username=cfg.dashboard_auth_username,
+            password=cfg.dashboard_auth_password,
+            enabled=cfg.dashboard_auth_enabled,
+        )
     app.state.settings = cfg
     app.state.repository = repo
     app.state.orchestrator = pipe

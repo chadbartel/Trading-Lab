@@ -561,6 +561,127 @@ def test_client(
         yield client
 
 
+def _build_test_app_with_settings(
+    cfg: TradingLabSettings,
+    repo: TimescaleTradeLedgerRepository,
+    open_market_clock_port: StubMarketClockPort,
+):
+    def chat_handler(body: dict[str, Any]) -> httpx.Response:
+        user_msg = json.loads(body["messages"][-1]["content"])
+        if "window_days" in user_msg:
+            content = json.dumps(
+                {
+                    "summary": "Auth test reflection.",
+                    "lessons_learned": ["Stay disciplined."],
+                    "notes": "Keep balanced weights.",
+                    "suggested_weights": {
+                        "momentum_weight": 0.30,
+                        "trend_weight": 0.25,
+                        "mean_reversion_weight": 0.20,
+                        "news_sentiment_weight": 0.15,
+                        "volatility_penalty_weight": 0.10,
+                    },
+                }
+            )
+        else:
+            content = json.dumps(
+                {
+                    "action": "HOLD",
+                    "confidence": 0.60,
+                    "sentiment_score": 0.0,
+                    "target_position_pct": 0.0,
+                    "stop_loss_pct": 0.03,
+                    "catalyst_summary": "Neutral setup.",
+                    "rationale": "Auth test hold.",
+                }
+            )
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": content}})
+
+    transport = make_mock_ollama_transport(chat_handler)
+    llm = OllamaThesisEngine(
+        base_url=cfg.ollama_base_url,
+        model=cfg.ollama_model,
+        timeout_seconds=cfg.ollama_timeout_seconds,
+        transport=transport,
+    )
+    broker = VirtualLedgerBrokerExecutor(
+        repository=repo,
+        initial_cash=cfg.initial_cash,
+        paper_only=cfg.paper_only,
+    )
+    reflection = WeeklyReflectionService(settings=cfg, repository=repo, llm_engine=llm)
+    shadow_observer = build_shadow_quant_observer(settings=cfg, repository=repo)
+    market_clock_gate = MarketClockGate(
+        clock_port=open_market_clock_port,
+        require_market_open=cfg.require_market_open,
+    )
+    orchestrator = TradingPipelineOrchestrator(
+        settings=cfg,
+        market_data=SyntheticMarketDataProvider(),
+        news_provider=SyntheticNewsProvider(),
+        quant_analyzer=DeterministicQuantitativeAnalyzer(),
+        llm_engine=llm,
+        risk_gate=DeterministicRiskGate(cfg),
+        broker=broker,
+        repository=repo,
+        reflection_service=reflection,
+        shadow_observer=shadow_observer,
+        market_clock_gate=market_clock_gate,
+    )
+    return create_app(
+        settings=cfg,
+        repository=repo,
+        orchestrator=orchestrator,
+        llm_engine=llm,
+    )
+
+
+@pytest.fixture()
+def auth_credentials() -> tuple[str, str]:
+    """Synthetic Basic Auth username/password pair for unit tests."""
+    return ("test-admin", "s3cr3t-p@ss-with:colon")
+
+
+@pytest.fixture()
+def authenticated_test_client(
+    settings: TradingLabSettings,
+    repo: TimescaleTradeLedgerRepository,
+    open_market_clock_port: StubMarketClockPort,
+    auth_credentials: tuple[str, str],
+):
+    """FastAPI TestClient with HTTP Basic Auth enabled and valid synthetic credentials."""
+    username, password = auth_credentials
+    authed_cfg = settings.model_copy(
+        update={
+            "dashboard_auth_enabled": True,
+            "dashboard_auth_username": username,
+            "dashboard_auth_password": password,
+        }
+    )
+    app = _build_test_app_with_settings(authed_cfg, repo, open_market_clock_port)
+    with TestClient(app) as client:
+        yield client
+
+
+@pytest.fixture()
+def fail_closed_auth_test_client(
+    settings: TradingLabSettings,
+    repo: TimescaleTradeLedgerRepository,
+    open_market_clock_port: StubMarketClockPort,
+):
+    """FastAPI TestClient with auth enabled but missing credentials (fail-closed mode)."""
+    unconfigured_cfg = settings.model_copy(
+        update={
+            "dashboard_auth_enabled": True,
+            "dashboard_auth_username": "",
+            "dashboard_auth_password": "",
+        }
+    )
+    app = _build_test_app_with_settings(unconfigured_cfg, repo, open_market_clock_port)
+    with TestClient(app) as client:
+        yield client
+
+
 # ---------------------------------------------------------------------------
 # Step Functions & AWS CDK v2 centralized fixtures
 # ---------------------------------------------------------------------------
