@@ -63,6 +63,11 @@ class TradingLabSettings(BaseSettings):
     scheduler_reflection_cron: str = Field(default="0 10 * * sat")
     require_market_open: bool = Field(default=True)
 
+    # Dashboard & API HTTP Basic Authentication (fail-closed when enabled)
+    dashboard_auth_enabled: bool = Field(default=False)
+    dashboard_auth_username: str = Field(default="")
+    dashboard_auth_password: str = Field(default="")
+
     # Filesystem paths (mounted under /mnt/ollama_storage/trading_lab on monolith)
     log_dir: str = Field(default="/app/logs")
     artifacts_dir: str = Field(default="/app/artifacts")
@@ -98,3 +103,12 @@ class TradingLabSettings(BaseSettings):
     def execution_mode(self) -> str:
         """Active paper execution backend identifier."""
         return "alpaca_paper" if self.alpaca_configured else "virtual_ledger"
+
+    @property
+    def dashboard_auth_active(self) -> bool:
+        """True when dashboard HTTP Basic Auth is enabled or credentials are supplied."""
+        return bool(
+            self.dashboard_auth_enabled
+            or self.dashboard_auth_username.strip()
+            or self.dashboard_auth_password
+        )
