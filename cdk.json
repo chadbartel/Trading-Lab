@@ -19,7 +19,7 @@
     "state_store_url_ssm_param": "/shared/services/state-store/url",
     "state_store_arn_ssm_param": "/shared/services/state-store/arn",
     "reserved_concurrency": "2",
-    "schedule_expression": "cron(30 9 ? * MON-FRI *)",
+    "schedule_expression": "cron(0,30 9-15 ? * MON-FRI *)",
     "schedule_timezone": "America/New_York",
     "post_open_wait_seconds": "0",
     "ticker_allowlist": "AAPL,MSFT,NVDA,AMZN,GOOGL,SPY",

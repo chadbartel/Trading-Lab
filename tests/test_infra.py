@@ -170,7 +170,7 @@ def test_eventbridge_scheduler_targets_state_machine_with_new_york_timezone(
         "AWS::Scheduler::Schedule",
         {
             "Name": "trading-lab-market-schedule",
-            "ScheduleExpression": "cron(30 9 ? * MON-FRI *)",
+            "ScheduleExpression": "cron(0,30 9-15 ? * MON-FRI *)",
             "ScheduleExpressionTimezone": "America/New_York",
             "State": "ENABLED",
             "FlexibleTimeWindow": {"Mode": "OFF"},

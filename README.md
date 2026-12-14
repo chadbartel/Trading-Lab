@@ -8,7 +8,7 @@ Autonomous, paper-only trading lab built with **Python 3.14+**, **Poetry**, **Py
 
 ```mermaid
 flowchart TD
-    Sched["EventBridge Scheduler<br/>cron(30 9 ? * MON-FRI *)<br/>America/New_York"] --> Clock["CheckMarketClock<br/>(Lambda · 256MB · 30s · Read-Only)"]
+    Sched["EventBridge Scheduler<br/>cron(0,30 9-15 ? * MON-FRI *)<br/>America/New_York"] --> Clock["CheckMarketClock<br/>(Lambda · 256MB · 30s · Read-Only)"]
     Clock --> IsOpen{"IsMarketOpen<br/>(Choice)"}
     IsOpen -- "market_open == false" --> Closed(["MarketClosed<br/>(Succeed)"])
     IsOpen -- "market_open == true<br/>& wait_seconds > 0" --> Wait["WaitForVolatilitySettle<br/>(Wait · SecondsPath: $.wait_seconds)"]
@@ -27,7 +27,7 @@ flowchart TD
 ```
 
 ```text
-EventBridge Scheduler (MON-FRI 09:30 America/New_York)
+EventBridge Scheduler (MON-FRI every 30m 09:00-15:30 America/New_York; active 09:30-15:30 ET)
   └─> [CheckMarketClock] ──> <IsMarketOpen?>
                                 ├─ false ──────────────> (MarketClosed)
                                 ├─ true & wait > 0 ────> [WaitForVolatilitySettle] ──┐
@@ -54,14 +54,12 @@ EventBridge Scheduler (MON-FRI 09:30 America/New_York)
 
 AWS Step Functions **Standard Workflows** include **4,000 state transitions/month** under the AWS Always Free tier (never `EXPRESS`, which has no Always Free tier).
 
-| Scenario | Transitions / Run | Runs / Month | Monthly Transitions | % of 4,000 Free Tier |
+| Scenario | Transitions / Run | Runs / Day | Monthly Transitions (22 trading days) | % of 4,000 Free Tier |
 | --- | --- | --- | --- | --- |
-| Closed session (holiday/off-hours): `Start -> CheckMarketClock -> IsMarketOpen -> MarketClosed` | **4** | ~1–2 | ~4–8 | 0.2% |
-| Open day, no trades (`wait_seconds=0`): `Start -> CheckMarketClock -> IsMarketOpen -> EvaluateSignals -> RunRiskGate -> HasApprovedOrders -> NoTradesExecuted` | **7** | ~10 | ~70 | 1.8% |
-| Open day, trades executed (`wait_seconds=0`): `Start -> CheckMarketClock -> IsMarketOpen -> EvaluateSignals -> RunRiskGate -> HasApprovedOrders -> ExecuteOrders -> End` | **7** | ~11 | ~77 | 1.9% |
-| Open day with optional `WaitForVolatilitySettle` (`wait_seconds > 0`) | **8** | ~21 | ~168 | 4.2% |
-| **Default daily open schedule (`cron(30 9 ? * MON-FRI *)`, ~21 trading days/mo)** | **7–8** | **~22** | **~155–176** | **~4.4% ($0.00/mo)** |
-| Optional 30-min intraday schedule (`cron(0,30 9-16 ? * MON-FRI *)`) | **4–7** | ~294 | ~1,800–2,058 | ~51% ($0.00/mo) |
+| Pre-open check (`09:00` ET -> `MarketClosed`) | **4** | 1 | **88** | 2.2% |
+| Open market run (`09:30–15:30` ET, `wait_seconds=0`) | **7** | 13 | **2,002** | 50.1% |
+| **Default full-day 30-min schedule (`cron(0,30 9-15 ? * MON-FRI *)`)** | **4–7** | **14 (13 active)** | **~2,090** | **~52.3% ($0.00/mo)** |
+| Full-day schedule with `WaitForVolatilitySettle` (`wait_seconds > 0`) | **4–8** | **14 (13 active)** | **~2,376** | **~59.4% ($0.00/mo)** |
 
 ### Optional Bounded `Map` Pattern (Future Per-Symbol Fan-Out)
 
