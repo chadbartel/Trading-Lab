@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from trading_lab.config import TradingLabSettings
 from trading_lab.quant.guardrails import (
     OutlierGuardrailService,
     WeightClampResult,
@@ -31,7 +30,6 @@ from trading_lab.quant.schemas import (
     SizingRecommendation,
     VolatilityRegime,
 )
-from trading_lab.quant.shadow import ShadowQuantObserver
 from trading_lab.quant.signals import (
     CompositeQuantEvaluator,
     MeanReversionSignalGenerator,
@@ -40,7 +38,18 @@ from trading_lab.quant.signals import (
 from trading_lab.quant.sizing import VolatilityTargetPositionSizer
 
 if TYPE_CHECKING:
+    from trading_lab.config import TradingLabSettings
     from trading_lab.interfaces.contracts import TradeLedgerRepository
+    from trading_lab.quant.shadow import ShadowQuantObserver
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy-load homelab-only ShadowQuantObserver so AWS Lambda stages stay stdlib+Pydantic."""
+    if name == "ShadowQuantObserver":
+        from trading_lab.quant.shadow import ShadowQuantObserver
+
+        return ShadowQuantObserver
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def build_shadow_quant_observer(
@@ -50,6 +59,8 @@ def build_shadow_quant_observer(
     bars_port: MarketBarsPort | None = None,
 ) -> ShadowQuantObserver:
     """Construct the default dependency-injected ShadowQuantObserver stack."""
+    from trading_lab.quant.shadow import ShadowQuantObserver
+
     effective_bars_port = bars_port or RepositoryMarketBarsAdapter(repository)
     regime_classifier = RealizedVolRegimeClassifier(
         outlier_sigma_threshold=settings.outlier_sigma_threshold,

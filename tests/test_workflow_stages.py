@@ -501,3 +501,34 @@ class TestExecuteOrdersStage:
         )
         assert s4["submitted_count"] == len(s3["approved_orders"])
         assert s4["deduplicated_count"] == 0
+
+
+def test_lambda_handlers_import_without_homelab_only_dependencies() -> None:
+    """Guard against Lambda Runtime.ImportModuleError when homelab-only packages are absent."""
+    import subprocess
+    import sys
+
+    script = (
+        "import importlib, sys\n"
+        "blocked = ("
+        "'pydantic_settings', 'fastapi', 'sqlalchemy', 'psycopg', "
+        "'apscheduler', 'alpaca', 'httpx', 'feedparser', 'jinja2', 'uvicorn'"
+        ")\n"
+        "for mod in blocked:\n"
+        "    sys.modules[mod] = None\n"
+        "for handler in ("
+        "'trading_lab.handlers.check_market_clock', "
+        "'trading_lab.handlers.evaluate_signals', "
+        "'trading_lab.handlers.run_risk_gate', "
+        "'trading_lab.handlers.execute_orders'"
+        "):\n"
+        "    mod = importlib.import_module(handler)\n"
+        "    assert callable(mod.lambda_handler)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Lambda handler import leaked homelab dep:\n{proc.stderr}"
