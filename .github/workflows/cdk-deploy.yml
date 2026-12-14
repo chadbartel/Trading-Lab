@@ -1,0 +1,148 @@
+name: CDK Verify and Deploy
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cdk-deploy-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  verify:
+    name: Verify (Lint, Typecheck, Unit Tests, Offline CDK Synth)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.14
+        id: setup-python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install and configure Poetry
+        run: |
+          pip install poetry
+          poetry config virtualenvs.in-project true
+
+      - name: Cache Poetry virtual environment
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('poetry.lock', 'pyproject.toml') }}
+
+      - name: Select Python 3.14 environment and install dependencies
+        run: |
+          poetry env use python3.14
+          poetry install --no-interaction --no-ansi
+
+      - name: Run Ruff lint checks
+        run: poetry run ruff check .
+
+      - name: Run Mypy strict type checks
+        run: poetry run mypy src
+
+      - name: Run Pytest unit tests
+        run: poetry run pytest -v
+
+      - name: Run offline CDK synthesis
+        run: npx --yes aws-cdk synth --quiet
+
+  deploy:
+    name: Deploy AWS CDK Stack
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.14
+        id: setup-python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install and configure Poetry
+        run: |
+          pip install poetry
+          poetry config virtualenvs.in-project true
+
+      - name: Cache Poetry virtual environment
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('poetry.lock', 'pyproject.toml') }}
+
+      - name: Select Python 3.14 environment and install dependencies
+        run: |
+          poetry env use python3.14
+          poetry install --no-interaction --no-ansi
+
+      - name: Configure AWS credentials (GitHub OIDC)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN || vars.AWS_DEPLOY_ROLE_ARN || 'arn:aws:iam::117580903444:role/github-actions-cdk-deploy' }}
+          aws-region: ${{ secrets.AWS_REGION || vars.AWS_REGION || 'us-west-2' }}
+          mask-aws-account-id: true
+
+      - name: Deploy AWS CDK stacks
+        run: npx --yes aws-cdk deploy --all --require-approval never --outputs-file cdk-outputs.json
+
+      - name: Write stack outputs to job summary
+        run: |
+          python3 - <<'PYEOF'
+          import json
+          import os
+          from pathlib import Path
+
+          summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          outputs_path = Path("cdk-outputs.json")
+
+          lines = ["## AWS CDK Stack Outputs", ""]
+          if not outputs_path.is_file():
+              lines.append("_No `cdk-outputs.json` file was generated._")
+          else:
+              data = json.loads(outputs_path.read_text(encoding="utf-8"))
+              rows = [
+                  (stack, key, value)
+                  for stack, outputs in sorted(data.items())
+                  if isinstance(outputs, dict)
+                  for key, value in sorted(outputs.items())
+              ]
+              if not rows:
+                  lines.append("_No stack outputs reported._")
+              else:
+                  lines.extend(["| Stack | Output | Value |", "| --- | --- | --- |"])
+                  for stack, key, value in rows:
+                      safe_stack = str(stack).replace("|", "\\|").replace("\n", " ")
+                      safe_key = str(key).replace("|", "\\|").replace("\n", " ")
+                      safe_val = str(value).replace("|", "\\|").replace("\n", " ")
+                      lines.append(f"| `{safe_stack}` | `{safe_key}` | `{safe_val}` |")
+
+          with summary_path.open("a", encoding="utf-8") as handle:
+              handle.write("\n".join(lines) + "\n")
+          PYEOF

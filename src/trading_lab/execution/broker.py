@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Any
 
 from trading_lab.config import TradingLabSettings
 from trading_lab.domain.models import (
@@ -24,7 +25,7 @@ from trading_lab.risk.gate import (
 logger = logging.getLogger(__name__)
 
 
-def build_alpaca_trading_client(settings: TradingLabSettings):
+def build_alpaca_trading_client(settings: TradingLabSettings) -> Any:
     """Instantiate an alpaca-py TradingClient with strict paper-only URL assertions."""
     from alpaca.trading.client import TradingClient
 
@@ -59,7 +60,7 @@ class AlpacaPaperBrokerExecutor(BrokerExecutor):
     def mode(self) -> str:
         return "alpaca_paper"
 
-    def _build_client(self):
+    def _build_client(self) -> Any:
         return build_alpaca_trading_client(self._settings)
 
     def _submit_sync(self, order: OrderRequest) -> OrderExecution:

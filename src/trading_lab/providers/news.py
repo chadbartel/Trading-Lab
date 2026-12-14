@@ -6,6 +6,7 @@ import asyncio
 import logging
 from calendar import timegm
 from datetime import UTC, datetime
+from typing import Any
 
 import feedparser
 import httpx
@@ -67,7 +68,7 @@ class RSSNewsProvider(NewsProvider):
         self._timeout = timeout_seconds
         self._transport = transport
 
-    async def _fetch_feed(self, client: httpx.AsyncClient, url: str) -> list[dict]:
+    async def _fetch_feed(self, client: httpx.AsyncClient, url: str) -> list[dict[str, Any]]:
         resp = await client.get(url)
         resp.raise_for_status()
         parsed = feedparser.parse(resp.text)

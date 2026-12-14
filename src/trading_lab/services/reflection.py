@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from trading_lab.config import TradingLabSettings
 from trading_lab.domain.models import ReflectionReport, new_id, utc_now
@@ -234,7 +235,7 @@ class WeeklyReflectionService(ReflectionService):
         return report
 
     def _write_artifact(
-        self, *, report_id: str, now, report_payload: dict
+        self, *, report_id: str, now: datetime, report_payload: dict[str, Any]
     ) -> str | None:
         import json
 

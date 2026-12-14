@@ -1,0 +1,29 @@
+{
+  "app": "poetry run python -m infra.app",
+  "watch": {
+    "include": ["src/**", "infra/**"],
+    "exclude": ["cdk.out", "**/__pycache__"]
+  },
+  "context": {
+    "@aws-cdk/core:bootstrapQualifier": "agy01",
+    "@aws-cdk/core:permissionsBoundary": {
+      "name": "antigravity-cdk-boundary"
+    },
+    "service_name": "Trading Lab",
+    "service_slug": "trading-lab",
+    "package_name": "trading_lab",
+    "python_version": "3.14",
+    "aws_region": "us-west-2",
+    "shared_sns_topic_arn_ssm_param": "/shared/events/bus-topic-arn",
+    "shared_pydantic_layer_arn_ssm_param": "/shared/layers/pydantic-py314-arm64/arn",
+    "state_store_url_ssm_param": "/shared/services/state-store/url",
+    "state_store_arn_ssm_param": "/shared/services/state-store/arn",
+    "reserved_concurrency": "2",
+    "schedule_expression": "cron(30 9 ? * MON-FRI *)",
+    "schedule_timezone": "America/New_York",
+    "post_open_wait_seconds": "0",
+    "ticker_allowlist": "AAPL,MSFT,NVDA,AMZN,GOOGL,SPY",
+    "benchmark_symbol": "SPY",
+    "enable_execution_summary_email": "false"
+  }
+}

@@ -559,3 +559,325 @@ def test_client(
     )
     with TestClient(app) as client:
         yield client
+
+
+# ---------------------------------------------------------------------------
+# Step Functions & AWS CDK v2 centralized fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def aws_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Provide dummy AWS credentials for moto and SigV4 unit tests."""
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_SECURITY_TOKEN", "testing")
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-west-2")
+    monkeypatch.setenv("AWS_REGION", "us-west-2")
+
+
+class StubWorkflowClockPort:
+    """In-memory stub implementing trading_lab.ports.MarketClockPort."""
+
+    def __init__(self, reading: Any) -> None:
+        self._reading = reading
+        self.call_count = 0
+
+    def get_clock(self) -> Any:
+        self.call_count += 1
+        return self._reading
+
+
+class FailingWorkflowClockPort:
+    """Stub MarketClockPort raising RetryableNetworkError."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        from trading_lab.ports import RetryableNetworkError
+
+        self._error = error or RetryableNetworkError("Simulated transient clock outage")
+        self.call_count = 0
+
+    def get_clock(self) -> Any:
+        self.call_count += 1
+        raise self._error
+
+
+class StubWorkflowMarketDataPort:
+    """In-memory stub implementing trading_lab.ports.MarketDataPort."""
+
+    def __init__(self, bars_by_symbol: dict[str, list[Bar]]) -> None:
+        self._bars = {k.upper(): list(v) for k, v in bars_by_symbol.items()}
+
+    def get_daily_bars(self, symbol: str, *, limit: int = 90) -> Sequence[Bar]:
+        return self._bars.get(symbol.upper(), [])[-limit:]
+
+
+class StubPortfolioReadPort:
+    """In-memory read-only portfolio snapshot stub."""
+
+    def __init__(self, snapshot: Any) -> None:
+        self._snapshot = snapshot
+
+    def get_account_snapshot(self) -> Any:
+        return self._snapshot
+
+
+class StubBrokerExecutionPort:
+    """In-memory broker execution stub recording submitted orders."""
+
+    def __init__(self, *, mode: str = "virtual_ledger") -> None:
+        self._mode = mode
+        self.submitted_orders: list[Any] = []
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    def submit_order(self, order: Any) -> Any:
+        from trading_lab.schemas import BrokerOrderSubmission
+
+        self.submitted_orders.append(order)
+        return BrokerOrderSubmission(
+            broker_mode=self._mode,
+            broker_order_id=f"stub-{order.idempotency_key}",
+            status="filled",
+            fill_price=order.reference_price,
+            filled_quantity=order.quantity,
+            message=f"Stub filled {order.side} {order.symbol}.",
+        )
+
+
+class InMemoryStateStore:
+    """In-memory stub implementing trading_lab.ports.StateStorePort."""
+
+    def __init__(self) -> None:
+        self.items: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def get_item(
+        self,
+        *,
+        namespace: str,
+        entity_type: str,
+        item_id: str,
+    ) -> dict[str, Any] | None:
+        return self.items.get((namespace, entity_type, item_id))
+
+    def put_item(
+        self,
+        *,
+        namespace: str,
+        entity_type: str,
+        item: Any,
+    ) -> bool:
+        self.items[(namespace, entity_type, item.item_id)] = dict(item.payload)
+        return True
+
+    def batch_exists(
+        self,
+        *,
+        namespace: str,
+        entity_type: str,
+        item_ids: Sequence[str],
+    ) -> set[str]:
+        return {
+            item_id
+            for item_id in item_ids
+            if (namespace, entity_type, item_id) in self.items
+        }
+
+    def batch_put(
+        self,
+        *,
+        namespace: str,
+        entity_type: str,
+        items: Sequence[Any],
+    ) -> int:
+        for item in items:
+            self.items[(namespace, entity_type, item.item_id)] = dict(item.payload)
+        return len(items)
+
+
+class RecordingNotifierPort:
+    """In-memory notifier stub recording emitted EmailNotificationPayload objects."""
+
+    def __init__(self) -> None:
+        self.sent_payloads: list[Any] = []
+
+    def send_email_notification(self, payload: Any) -> str:
+        self.sent_payloads.append(payload)
+        return f"msg-{len(self.sent_payloads)}"
+
+
+@pytest.fixture()
+def workflow_config() -> Any:
+    """Default WorkflowConfig for deterministic Step Functions stage tests."""
+    from trading_lab.workflow import WorkflowConfig
+
+    return WorkflowConfig(
+        service_slug="trading-lab",
+        paper_only=True,
+        watchlist=("AAPL", "MSFT", "SPY"),
+        benchmark_symbol="SPY",
+        post_open_wait_seconds=0,
+        order_execution_enabled=True,
+        enable_execution_summary_email=False,
+    )
+
+
+@pytest.fixture()
+def workflow_open_clock_port(market_timezone: ZoneInfo) -> StubWorkflowClockPort:
+    """Clock port reporting an open US equity market session."""
+    from trading_lab.ports import ClockReading
+
+    return StubWorkflowClockPort(
+        ClockReading(
+            is_open=True,
+            timestamp=datetime(2026, 3, 16, 9, 35, tzinfo=market_timezone),
+            next_open=datetime(2026, 3, 17, 9, 30, tzinfo=market_timezone),
+            next_close=datetime(2026, 3, 16, 16, 0, tzinfo=market_timezone),
+            source="alpaca_paper_clock",
+        )
+    )
+
+
+@pytest.fixture()
+def workflow_closed_clock_port(market_timezone: ZoneInfo) -> StubWorkflowClockPort:
+    """Clock port reporting a closed US market holiday."""
+    from trading_lab.ports import ClockReading
+
+    return StubWorkflowClockPort(
+        ClockReading(
+            is_open=False,
+            timestamp=datetime(2026, 1, 19, 9, 35, tzinfo=market_timezone),
+            next_open=datetime(2026, 1, 20, 9, 30, tzinfo=market_timezone),
+            next_close=datetime(2026, 1, 20, 16, 0, tzinfo=market_timezone),
+            source="alpaca_paper_clock",
+        )
+    )
+
+
+@pytest.fixture()
+def in_memory_state_store() -> InMemoryStateStore:
+    """Fresh in-memory StateStorePort fixture."""
+    return InMemoryStateStore()
+
+
+@pytest.fixture()
+def stub_broker_port() -> StubBrokerExecutionPort:
+    """Fresh StubBrokerExecutionPort fixture."""
+    return StubBrokerExecutionPort()
+
+
+@pytest.fixture()
+def recording_notifier() -> RecordingNotifierPort:
+    """Fresh RecordingNotifierPort fixture."""
+    return RecordingNotifierPort()
+
+
+@pytest.fixture()
+def sample_run_context_event() -> dict[str, Any]:
+    """Sample Step Functions entry event payload."""
+    return {
+        "run_id": "run-20260316-001",
+        "trigger_source": "eventbridge-scheduler",
+    }
+
+
+@pytest.fixture()
+def sample_clock_open_event() -> dict[str, Any]:
+    """Sample CheckMarketClock output event for an open session."""
+    return {
+        "run_id": "run-20260316-001",
+        "market_open": True,
+        "session_date": "2026-03-16",
+        "wait_seconds": 0,
+        "checked_at_utc": "2026-03-16T13:35:00Z",
+        "clock_source": "alpaca_paper_clock",
+        "reason": "market_open",
+        "next_open": "2026-03-17T09:30:00-04:00",
+        "next_close": "2026-03-16T16:00:00-04:00",
+    }
+
+
+@pytest.fixture()
+def sample_account_snapshot() -> Any:
+    """Default read-only $100k paper portfolio snapshot."""
+    from trading_lab.schemas import AccountSnapshot, BrokerPosition
+
+    return AccountSnapshot(
+        equity=100_000.0,
+        cash=92_000.0,
+        daily_drawdown_pct=0.005,
+        positions={
+            "MSFT": BrokerPosition(
+                symbol="MSFT",
+                quantity=20.0,
+                market_value=8_000.0,
+                avg_entry_price=400.0,
+            )
+        },
+        broker_mode="virtual_ledger",
+    )
+
+
+@pytest.fixture(scope="session")
+def trading_pipeline_template() -> Any:
+    """Synthesized CDK Template for TradingPipelineStack using cdk.json context."""
+    import aws_cdk as cdk
+    from aws_cdk.assertions import Template
+
+    from infra.app import TradingPipelineStack
+
+    cdk_json = json.loads(
+        (Path(__file__).resolve().parents[1] / "cdk.json").read_text(encoding="utf-8")
+    )
+    context = dict(cdk_json["context"])
+    app = cdk.App(context=context)
+    stack = TradingPipelineStack(
+        app,
+        "trading-lab-stack",
+        service_name=str(context["service_name"]),
+        service_slug=str(context["service_slug"]),
+        package_name=str(context["package_name"]),
+        python_version=str(context["python_version"]),
+        shared_sns_topic_arn_ssm_param=str(context["shared_sns_topic_arn_ssm_param"]),
+        shared_pydantic_layer_arn_ssm_param=str(
+            context["shared_pydantic_layer_arn_ssm_param"]
+        ),
+        state_store_url_ssm_param=str(context["state_store_url_ssm_param"]),
+        state_store_arn_ssm_param=str(context["state_store_arn_ssm_param"]),
+        reserved_concurrency=int(str(context["reserved_concurrency"])),
+        schedule_expression=str(context["schedule_expression"]),
+        schedule_timezone=str(context["schedule_timezone"]),
+        post_open_wait_seconds=int(str(context["post_open_wait_seconds"])),
+        ticker_allowlist=str(context["ticker_allowlist"]),
+        benchmark_symbol=str(context["benchmark_symbol"]),
+        enable_execution_summary_email=str(
+            context["enable_execution_summary_email"]
+        ).lower()
+        == "true",
+        env=cdk.Environment(region=str(context["aws_region"])),
+        synthesizer=cdk.DefaultStackSynthesizer(
+            qualifier=str(context["@aws-cdk/core:bootstrapQualifier"])
+        ),
+    )
+    return Template.from_stack(stack)
+
+
+@pytest.fixture(scope="session")
+def trading_pipeline_asl_definition(trading_pipeline_template: Any) -> dict[str, Any]:
+    """Parsed Amazon States Language JSON definition from the synthesized state machine."""
+    state_machines = trading_pipeline_template.find_resources(
+        "AWS::StepFunctions::StateMachine"
+    )
+    assert len(state_machines) == 1
+    sm = next(iter(state_machines.values()))
+    defn_raw = sm["Properties"]["DefinitionString"]
+    if isinstance(defn_raw, str):
+        return dict(json.loads(defn_raw))
+    parts = defn_raw["Fn::Join"][1]
+    materialized = "".join(
+        part if isinstance(part, str) else "<CFN_TOKEN>" for part in parts
+    )
+    return dict(json.loads(materialized))

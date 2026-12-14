@@ -21,6 +21,10 @@ build/
 logs/
 artifacts/
 
+# AWS CDK outputs
+cdk.out/
+cdk-outputs.json
+
 # Ephemeral agent logs & scratch
 .agent-logs/
 .agents/tmp/
