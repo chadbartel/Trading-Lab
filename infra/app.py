@@ -22,7 +22,7 @@ DEFAULT_SHARED_SNS_TOPIC_ARN_SSM_PARAM = "/shared/events/bus-topic-arn"
 DEFAULT_SHARED_PYDANTIC_LAYER_ARN_SSM_PARAM = "/shared/layers/pydantic-py314-arm64/arn"
 DEFAULT_STATE_STORE_URL_SSM_PARAM = "/shared/services/state-store/url"
 DEFAULT_STATE_STORE_ARN_SSM_PARAM = "/shared/services/state-store/arn"
-DEFAULT_SCHEDULE_EXPRESSION = "cron(30 9 ? * MON-FRI *)"
+DEFAULT_SCHEDULE_EXPRESSION = "cron(0,30 9-15 ? * MON-FRI *)"
 DEFAULT_SCHEDULE_TIMEZONE = "America/New_York"
 DEFAULT_WATCHLIST = "AAPL,MSFT,NVDA,AMZN,GOOGL,SPY"
 
