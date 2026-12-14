@@ -1,44 +1,66 @@
 [tool.poetry]
 name = "trading-lab"
-version = "0.1.0"
-description = "Autonomous Paper-Trading Lab with Deterministic Quantitative Analytics, Ollama LLM Thesis Engine, Hard RiskGate, and TimescaleDB Ledger"
+version = "0.2.0"
+description = "Autonomous Paper-Trading Lab with AWS Step Functions Standard Workflow orchestration, Deterministic Quantitative Analytics, Hard RiskGate, and Zero-Cost CDK v2 Infrastructure"
 authors = ["Homelab Trading Lab"]
 packages = [{ include = "trading_lab", from = "src" }]
 
 [tool.poetry.dependencies]
-python = "^3.12"
+python = ">=3.14,<4.0"
+pydantic = ">=2.12,<3.0"
+boto3 = ">=1.44,<2.0"
 alpaca-py = ">=0.45.0"
-fastapi = ">=0.115.0"
-uvicorn = { version = ">=0.30.0", extras = ["standard"] }
-httpx = ">=0.27.0"
-sqlalchemy = ">=2.0.30"
-psycopg = { version = ">=3.2.0", extras = ["binary"] }
-apscheduler = ">=3.10.4,<4.0.0"
-pydantic = ">=2.7.0"
-pydantic-settings = ">=2.2.0"
-feedparser = ">=6.0.11"
-jinja2 = ">=3.1.4"
-tzdata = ">=2024.1"
+fastapi = ">=0.160.0"
+uvicorn = { version = ">=0.50.0", extras = ["standard"] }
+httpx = ">=0.28.0"
+sqlalchemy = ">=2.1.0"
+psycopg = { version = ">=3.3.0", extras = ["binary"] }
+apscheduler = ">=3.11.0,<4.0.0"
+pydantic-settings = ">=2.14.0"
+feedparser = ">=6.0.14"
+jinja2 = ">=3.1.6"
+tzdata = ">=2025.1"
 
 [tool.poetry.group.dev.dependencies]
-pytest = ">=8.2.0"
-pytest-asyncio = ">=0.23.7"
-ruff = ">=0.6.0"
+pytest = ">=9.0,<10.0"
+pytest-asyncio = ">=1.3.0"
+moto = { version = ">=5.2,<6.0", extras = ["sns", "ssm", "sqs", "dynamodb"] }
+ruff = ">=0.15,<1.0"
+mypy = ">=1.19,<2.0"
+aws-cdk-lib = ">=2.270.0,<3.0.0"
+constructs = ">=10.6.0,<11.0.0"
 
 [build-system]
-requires = ["poetry-core>=1.9.0"]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+pythonpath = [".", "src"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+addopts = "-q"
+filterwarnings = [
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated:UserWarning",
+]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py314"
 line-length = 100
+src = ["src", "."]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = ["B008"]
+
+[tool.mypy]
+python_version = "3.14"
+mypy_path = "src"
+strict = true
+warn_unused_configs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = ["boto3", "botocore.*", "alpaca.*", "feedparser", "apscheduler.*"]
+ignore_missing_imports = true

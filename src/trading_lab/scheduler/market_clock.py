@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Any, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
 
@@ -144,7 +144,7 @@ class LocalMarketClockAdapter:
             next_close=next_close,
         )
 
-    def _next_weekday_open(self, start_date) -> datetime:
+    def _next_weekday_open(self, start_date: date) -> datetime:
         day = start_date
         while day.weekday() >= 5:
             day += timedelta(days=1)
