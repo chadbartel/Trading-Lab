@@ -318,3 +318,11 @@ def test_zero_cost_guardrails_permissions_boundary_and_bootstrap_qualifier(
     assert "/shared/services/state-store/url" in ssm_defaults
     assert "/shared/services/state-store/arn" in ssm_defaults
     assert params["BootstrapVersion"]["Default"] == "/cdk-bootstrap/agy01/version"
+
+
+def test_dockerfile_matches_python_314_requirement() -> None:
+    """Ensure homelab Docker builds via Homelab-Ansible stay compatible with pyproject.toml."""
+    from pathlib import Path
+
+    dockerfile = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM python:3.14-slim" in dockerfile
