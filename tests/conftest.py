@@ -1002,3 +1002,188 @@ def trading_pipeline_asl_definition(trading_pipeline_template: Any) -> dict[str,
         part if isinstance(part, str) else "<CFN_TOKEN>" for part in parts
     )
     return dict(json.loads(materialized))
+
+
+@pytest.fixture()
+def fake_google_drive_client() -> Any:
+    """In-memory FakeGoogleDriveClient from google-drive-client for zero-mock sheet tests."""
+    from google_drive_client.testing import FakeGoogleDriveClient
+
+    return FakeGoogleDriveClient()
+
+
+@pytest.fixture()
+def google_sheets_trade_logger(fake_google_drive_client: Any) -> Any:
+    """GoogleSheetsTradeLogger wired to FakeGoogleDriveClient with default Trading Lab config."""
+    from trading_lab.adapters.google_sheets_logger import GoogleSheetsTradeLogger
+
+    return GoogleSheetsTradeLogger(client=fake_google_drive_client)
+
+
+@pytest.fixture()
+def sample_regime_diagnostics() -> Any:
+    """Representative SPY RegimeDiagnostics for Google Sheets and RiskGate tests."""
+    from trading_lab.quant.schemas import VolatilityRegime
+    from trading_lab.schemas import RegimeDiagnostics
+
+    return RegimeDiagnostics(
+        proxy_symbol="SPY",
+        regime=VolatilityRegime.NORMAL,
+        realized_vol_20d=0.142,
+        baseline_vol_60d=0.151,
+        vol_ratio=0.9404,
+        atr_14=4.25,
+        latest_daily_return=0.0042,
+        latest_return_zscore=0.35,
+        outlier_triggered=False,
+        bars_used=80,
+    )
+
+
+@pytest.fixture()
+def sample_mixed_signal_output(sample_regime_diagnostics: Any) -> Any:
+    """SignalEvaluationOutput containing approved, quant-blocked, and risk-blocked candidates."""
+    from trading_lab.quant.schemas import VolatilityRegime
+    from trading_lab.schemas import SignalEvaluationOutput, SignalProposal
+
+    return SignalEvaluationOutput(
+        run_id="run-sheets-001",
+        session_date="2026-03-16",
+        evaluated_at_utc="2026-03-16T14:00:00Z",
+        market_regime=VolatilityRegime.NORMAL,
+        regime_diagnostics=sample_regime_diagnostics,
+        watchlist=["AAPL", "MSFT", "NVDA", "SPY"],
+        proposals=[
+            SignalProposal(
+                symbol="AAPL",
+                side="BUY",
+                composite_score=0.62,
+                confidence=0.81,
+                latest_price=225.0,
+                regime=VolatilityRegime.NORMAL,
+                realized_vol_20d=0.18,
+                baseline_vol_60d=0.20,
+                vol_ratio=0.90,
+                atr_14=3.10,
+                signal_breakdown={"mean_reversion": 0.22, "momentum": 0.78},
+                rationale="Strong momentum breakout under normal volatility.",
+            ),
+            SignalProposal(
+                symbol="NVDA",
+                side="BUY",
+                composite_score=0.45,
+                confidence=0.72,
+                latest_price=135.0,
+                regime=VolatilityRegime.STRESS,
+                realized_vol_20d=0.58,
+                baseline_vol_60d=0.29,
+                vol_ratio=2.00,
+                atr_14=6.40,
+                signal_breakdown={"mean_reversion": 0.15, "momentum": 0.57},
+                rationale="Bullish trend during stress volatility spike.",
+            ),
+            SignalProposal(
+                symbol="MSFT",
+                side="BUY",
+                composite_score=0.50,
+                confidence=0.75,
+                latest_price=420.0,
+                regime=VolatilityRegime.NORMAL,
+                realized_vol_20d=0.16,
+                baseline_vol_60d=0.17,
+                vol_ratio=0.94,
+                atr_14=5.20,
+                signal_breakdown={"mean_reversion": 0.10, "momentum": 0.65},
+                rationale="Already at single-position exposure cap.",
+            ),
+            SignalProposal(
+                symbol="SPY",
+                side="BUY",
+                composite_score=0.30,
+                confidence=0.20,
+                latest_price=585.0,
+                regime=VolatilityRegime.NORMAL,
+                realized_vol_20d=0.14,
+                baseline_vol_60d=0.15,
+                vol_ratio=0.93,
+                atr_14=4.10,
+                signal_breakdown={"mean_reversion": 0.05, "momentum": 0.40},
+                rationale="Low confidence candidate.",
+            ),
+        ],
+    )
+
+
+@pytest.fixture()
+def sample_executed_risk_output(sample_regime_diagnostics: Any) -> Any:
+    """RiskGateOutput containing two approved orders with full quant features."""
+    from trading_lab.quant.schemas import VolatilityRegime
+    from trading_lab.schemas import ApprovedOrder, RiskGateOutput, build_order_idempotency_key
+
+    return RiskGateOutput(
+        run_id="run-exec-001",
+        session_date="2026-03-16",
+        evaluated_at_utc="2026-03-16T14:01:00Z",
+        market_regime=VolatilityRegime.NORMAL,
+        regime_diagnostics=sample_regime_diagnostics,
+        portfolio_equity=100_000.0,
+        portfolio_cash=92_000.0,
+        daily_drawdown_pct=0.005,
+        approved_orders=[
+            ApprovedOrder(
+                idempotency_key=build_order_idempotency_key(
+                    run_id="run-exec-001",
+                    session_date="2026-03-16",
+                    symbol="AAPL",
+                    side="BUY",
+                ),
+                symbol="AAPL",
+                side="BUY",
+                quantity=18.5,
+                reference_price=225.0,
+                notional=4_162.5,
+                stop_loss_price=218.25,
+                stop_loss_pct=0.03,
+                regime=VolatilityRegime.NORMAL,
+                regime_multiplier=1.0,
+                vol_target_multiplier=0.833333,
+                composite_score=0.62,
+                confidence=0.81,
+                realized_vol_20d=0.18,
+                baseline_vol_60d=0.20,
+                vol_ratio=0.90,
+                atr_14=3.10,
+                signal_breakdown={"mean_reversion": 0.22, "momentum": 0.78},
+                paper_only=True,
+                reason="Approved vol-targeted BUY 18.5000 AAPL.",
+            ),
+            ApprovedOrder(
+                idempotency_key=build_order_idempotency_key(
+                    run_id="run-exec-001",
+                    session_date="2026-03-16",
+                    symbol="SPY",
+                    side="BUY",
+                ),
+                symbol="SPY",
+                side="BUY",
+                quantity=8.0,
+                reference_price=585.0,
+                notional=4_680.0,
+                stop_loss_price=567.45,
+                stop_loss_pct=0.03,
+                regime=VolatilityRegime.NORMAL,
+                regime_multiplier=1.0,
+                vol_target_multiplier=1.056338,
+                composite_score=0.41,
+                confidence=0.70,
+                realized_vol_20d=0.142,
+                baseline_vol_60d=0.151,
+                vol_ratio=0.9404,
+                atr_14=4.25,
+                signal_breakdown={"mean_reversion": 0.12, "momentum": 0.53},
+                paper_only=True,
+                reason="Approved vol-targeted BUY 8.0000 SPY.",
+            ),
+        ],
+        rejected_reasons=[],
+    )

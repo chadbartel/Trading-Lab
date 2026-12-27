@@ -15,7 +15,7 @@ from aws_cdk import aws_sns as sns
 from aws_cdk import aws_ssm as ssm
 from constructs import Construct
 
-from infra.constructs.stage_lambda import ZeroCostStageLambda
+from infra.constructs.stage_lambda import ZeroCostStageLambda, resolve_lambda_code_path
 from infra.constructs.trading_workflow import TradingStepFunctionsWorkflow
 
 DEFAULT_SHARED_SNS_TOPIC_ARN_SSM_PARAM = "/shared/events/bus-topic-arn"
@@ -25,6 +25,10 @@ DEFAULT_STATE_STORE_ARN_SSM_PARAM = "/shared/services/state-store/arn"
 DEFAULT_SCHEDULE_EXPRESSION = "cron(0,30 9-15 ? * MON-FRI *)"
 DEFAULT_SCHEDULE_TIMEZONE = "America/New_York"
 DEFAULT_WATCHLIST = "AAPL,MSFT,NVDA,AMZN,GOOGL,SPY"
+DEFAULT_GOOGLE_DRIVE_INVOKER_POLICY_NAME = "google-drive-service-invoker"
+DEFAULT_GOOGLE_SHEETS_DOC_KEY = "trade-history"
+DEFAULT_GOOGLE_SHEETS_TITLE = "Trading Lab - Trade & Decision History"
+DEFAULT_GOOGLE_SHEETS_DECISIONS_TAB = "decisions_and_trades"
 
 
 def _parse_int(value: object, *, default: int) -> int:
@@ -69,6 +73,7 @@ class TradingPipelineStack(cdk.Stack):
         ticker_allowlist: str = DEFAULT_WATCHLIST,
         benchmark_symbol: str = "SPY",
         enable_execution_summary_email: bool = False,
+        require_lambda_bundle: bool = False,
         **kwargs: object,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)  # type: ignore[arg-type]
@@ -111,7 +116,18 @@ class TradingPipelineStack(cdk.Stack):
         )
 
         project_root = Path(__file__).resolve().parents[1]
-        src_path = project_root / "src"
+        code_path = resolve_lambda_code_path(
+            project_root,
+            package_name=package_name,
+            require_bundle=require_lambda_bundle,
+        )
+
+        # Zero-drift provider-owned ManagedPolicy (no hardcoded google-drive-service Lambda ARN).
+        google_drive_invoker_policy = iam.ManagedPolicy.from_managed_policy_name(
+            self,
+            "GoogleDriveInvokerPolicy",
+            DEFAULT_GOOGLE_DRIVE_INVOKER_POLICY_NAME,
+        )
 
         common_read_env = {
             "SERVICE_NAME": service_name,
@@ -122,6 +138,13 @@ class TradingPipelineStack(cdk.Stack):
             "BENCHMARK_SYMBOL": benchmark_symbol,
             "ORDER_EXECUTION_ENABLED": "false",
         }
+        google_sheets_env = {
+            "GOOGLE_SHEETS_LOGGING_ENABLED": "true",
+            "GOOGLE_SHEETS_SERVICE_NAME": service_slug,
+            "GOOGLE_SHEETS_DOC_KEY": DEFAULT_GOOGLE_SHEETS_DOC_KEY,
+            "GOOGLE_SHEETS_TITLE": DEFAULT_GOOGLE_SHEETS_TITLE,
+            "GOOGLE_SHEETS_DECISIONS_TAB": DEFAULT_GOOGLE_SHEETS_DECISIONS_TAB,
+        }
 
         # Stage 1: CheckMarketClock (30s, 256 MB, strictly read-only)
         self.check_market_clock_stage = ZeroCostStageLambda(
@@ -129,7 +152,7 @@ class TradingPipelineStack(cdk.Stack):
             "CheckMarketClockStage",
             function_name=f"{service_slug}-check-market-clock",
             handler=f"{package_name}.handlers.check_market_clock.lambda_handler",
-            code_path=src_path,
+            code_path=code_path,
             shared_layer=shared_pydantic_layer,
             python_version=python_version,
             memory_size=256,
@@ -174,7 +197,7 @@ class TradingPipelineStack(cdk.Stack):
             "EvaluateSignalsStage",
             function_name=f"{service_slug}-evaluate-signals",
             handler=f"{package_name}.handlers.evaluate_signals.lambda_handler",
-            code_path=src_path,
+            code_path=code_path,
             shared_layer=shared_pydantic_layer,
             python_version=python_version,
             memory_size=512,
@@ -206,7 +229,7 @@ class TradingPipelineStack(cdk.Stack):
             "RunRiskGateStage",
             function_name=f"{service_slug}-run-risk-gate",
             handler=f"{package_name}.handlers.run_risk_gate.lambda_handler",
-            code_path=src_path,
+            code_path=code_path,
             shared_layer=shared_pydantic_layer,
             python_version=python_version,
             memory_size=256,
@@ -214,11 +237,16 @@ class TradingPipelineStack(cdk.Stack):
             reserved_concurrency=reserved_concurrency,
             environment={
                 **common_read_env,
+                **google_sheets_env,
                 "CONFIG_SSM_PREFIX": f"/{service_slug}/config",
                 "STATE_STORE_URL": state_store_url,
                 "STATE_STORE_NAMESPACE": service_slug,
             },
         )
+        if self.run_risk_gate_stage.function.role is not None:
+            self.run_risk_gate_stage.function.role.add_managed_policy(
+                google_drive_invoker_policy
+            )
         self.run_risk_gate_stage.function.add_to_role_policy(
             iam.PolicyStatement(
                 sid="ReadRiskConfigParameters",
@@ -240,7 +268,7 @@ class TradingPipelineStack(cdk.Stack):
             "ExecuteOrdersStage",
             function_name=f"{service_slug}-execute-orders",
             handler=f"{package_name}.handlers.execute_orders.lambda_handler",
-            code_path=src_path,
+            code_path=code_path,
             shared_layer=shared_pydantic_layer,
             python_version=python_version,
             memory_size=256,
@@ -248,6 +276,7 @@ class TradingPipelineStack(cdk.Stack):
             reserved_concurrency=reserved_concurrency,
             environment={
                 **common_read_env,
+                **google_sheets_env,
                 "ORDER_EXECUTION_ENABLED": "true",
                 "EXECUTION_SSM_PREFIX": f"/{service_slug}/execution",
                 "ALPACA_PAPER_BASE_URL": "https://paper-api.alpaca.markets",
@@ -259,6 +288,10 @@ class TradingPipelineStack(cdk.Stack):
                 ),
             },
         )
+        if self.execute_orders_stage.function.role is not None:
+            self.execute_orders_stage.function.role.add_managed_policy(
+                google_drive_invoker_policy
+            )
         execution_param_arn = self.format_arn(
             service="ssm",
             resource="parameter",
@@ -455,6 +488,10 @@ def create_app() -> cdk.App:
         app.node.try_get_context("enable_execution_summary_email"),
         default=False,
     )
+    require_lambda_bundle = _parse_bool(
+        os.getenv("REQUIRE_LAMBDA_BUNDLE"),
+        default=False,
+    )
     bootstrap_qualifier = str(
         app.node.try_get_context("@aws-cdk/core:bootstrapQualifier") or "agy01"
     ).strip()
@@ -484,6 +521,7 @@ def create_app() -> cdk.App:
         ticker_allowlist=ticker_allowlist,
         benchmark_symbol=benchmark_symbol,
         enable_execution_summary_email=enable_execution_summary_email,
+        require_lambda_bundle=require_lambda_bundle,
         env=env,
         synthesizer=cdk.DefaultStackSynthesizer(qualifier=bootstrap_qualifier),
     )

@@ -15,6 +15,7 @@ from trading_lab.schemas import (
     BrokerOrderSubmission,
     EmailNotificationPayload,
     RiskGateOutput,
+    SheetTradeDecisionRow,
     SignalEvaluationOutput,
     SignalProposal,
     StateStorePutItem,
@@ -182,4 +183,16 @@ class ParameterStorePort(Protocol):
 
     def get_parameter(self, name: str, *, with_decryption: bool = False) -> str:
         """Return parameter string value."""
+        ...
+
+
+@runtime_checkable
+class TradeSheetLoggerPort(Protocol):
+    """Non-blocking port for append-only Google Sheets trade and decision logging."""
+
+    def log_decisions_and_trades(
+        self,
+        rows: Sequence[SheetTradeDecisionRow],
+    ) -> None:
+        """Append a batch of executed trade and quant/risk gate rows."""
         ...

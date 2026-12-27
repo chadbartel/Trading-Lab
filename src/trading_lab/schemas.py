@@ -10,17 +10,42 @@ import hashlib
 from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from trading_lab.quant.schemas import VolatilityRegime
 
 TradeSide = Literal["BUY", "SELL"]
+SheetDecisionStatus = Literal[
+    "EXECUTED",
+    "QUANT_BLOCKED",
+    "RISK_BLOCKED",
+    "ORDER_FAILED",
+    "SKIPPED",
+]
+SheetExecutionMode = Literal["PAPER", "SHADOW", "LIVE"]
+
+MARKET_TIMEZONE = ZoneInfo("America/New_York")
 
 
 def utc_now_iso() -> str:
     """Return current UTC timestamp formatted as ISO-8601 with trailing 'Z'."""
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def to_et_iso(iso_timestamp: str | None = None) -> str:
+    """Convert an ISO-8601 timestamp (or current UTC) to America/New_York ISO-8601."""
+    if iso_timestamp is None or not iso_timestamp.strip():
+        dt = datetime.now(UTC)
+    else:
+        cleaned = iso_timestamp.strip()
+        if cleaned.endswith("Z"):
+            cleaned = cleaned[:-1] + "+00:00"
+        dt = datetime.fromisoformat(cleaned)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(MARKET_TIMEZONE).isoformat()
 
 
 def build_order_idempotency_key(
@@ -166,6 +191,12 @@ class ApprovedOrder(BaseModel):
     regime_multiplier: float = Field(gt=0.0, le=1.0)
     vol_target_multiplier: float = Field(ge=0.0)
     composite_score: float = Field(ge=-1.0, le=1.0)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    realized_vol_20d: float | None = Field(default=None, ge=0.0)
+    baseline_vol_60d: float | None = Field(default=None, ge=0.0)
+    vol_ratio: float | None = Field(default=None, ge=0.0)
+    atr_14: float | None = Field(default=None, ge=0.0)
+    signal_breakdown: dict[str, float] = Field(default_factory=dict)
     paper_only: bool = Field(default=True)
     reason: str = Field(default="", max_length=512)
 
@@ -190,6 +221,7 @@ class RiskGateOutput(BaseModel):
     session_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
     evaluated_at_utc: str = Field(default_factory=utc_now_iso)
     market_regime: VolatilityRegime
+    regime_diagnostics: RegimeDiagnostics | None = Field(default=None)
     portfolio_equity: float = Field(ge=0.0)
     portfolio_cash: float = Field(ge=0.0)
     daily_drawdown_pct: float = Field(ge=0.0)
@@ -330,3 +362,61 @@ class EventEnvelope(BaseModel):
             schema_version=schema_version,
             data=dict(data),
         )
+
+
+class SheetTradeDecisionRow(BaseModel):
+    """Append-only Google Sheets row capturing executed trades and quant/risk gate decisions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Context & timing
+    run_id: str = Field(..., min_length=1, max_length=128)
+    event_timestamp_et: str = Field(..., min_length=1, max_length=64)
+    session_date: str = Field(..., pattern=r"^\d{4}-\d{2}-\d{2}$")
+    stage_name: str = Field(..., min_length=1, max_length=64)
+    execution_mode: SheetExecutionMode = "PAPER"
+    broker_mode: str = Field(default="", max_length=32)
+    ticker: str = Field(..., min_length=1, max_length=16)
+    idempotency_key: str = Field(default="", max_length=64)
+
+    # Decision & quant/risk gating
+    decision_status: SheetDecisionStatus
+    blocked_by_quant: bool
+    block_gate: str = Field(default="", max_length=64)
+    block_reasons: str = Field(default="", max_length=1024)
+
+    # Real quantitative & signal features from Trading-Lab
+    market_regime: str = Field(..., min_length=1, max_length=32)
+    market_proxy_symbol: str = Field(default="", max_length=16)
+    market_proxy_vol_ratio: float | None = Field(default=None)
+    market_proxy_return_zscore: float | None = Field(default=None)
+    market_outlier_triggered: bool | None = Field(default=None)
+    symbol_regime: str = Field(default="", max_length=32)
+    composite_score: float | None = Field(default=None)
+    confidence: float | None = Field(default=None)
+    signal_breakdown: str = Field(default="", max_length=1024)
+    latest_price: float | None = Field(default=None)
+    realized_vol_20d: float | None = Field(default=None)
+    baseline_vol_60d: float | None = Field(default=None)
+    vol_ratio: float | None = Field(default=None)
+    atr_14: float | None = Field(default=None)
+    regime_multiplier: float | None = Field(default=None)
+    vol_target_multiplier: float | None = Field(default=None)
+    stop_loss_price: float | None = Field(default=None)
+    stop_loss_pct: float | None = Field(default=None)
+
+    # Execution & portfolio details (cleanly blank for blocked candidates)
+    order_id: str = Field(default="", max_length=128)
+    side: str = Field(default="", max_length=16)
+    order_type: str = Field(default="", max_length=32)
+    requested_qty: float | None = Field(default=None)
+    filled_qty: float | None = Field(default=None)
+    requested_notional: float | None = Field(default=None)
+    filled_avg_price: float | None = Field(default=None)
+    order_status: str = Field(default="", max_length=32)
+    slippage_bps: float | None = Field(default=None)
+    portfolio_equity: float | None = Field(default=None)
+    buying_power: float | None = Field(default=None)
+    daily_drawdown_pct: float | None = Field(default=None)
+    realized_pnl: float | None = Field(default=None)
+    rationale: str = Field(default="", max_length=1024)

@@ -9,8 +9,10 @@ from typing import Any
 from trading_lab.adapters import (
     AlpacaRestBrokerExecutionAdapter,
     CachedSSMParameterStore,
+    GoogleSheetsTradeLogger,
     NoOpNotifierAdapter,
     NoOpStateStoreAdapter,
+    NoOpTradeSheetLogger,
     SigV4StateStoreAdapter,
     SnsNotifierAdapter,
     VirtualBrokerExecutionAdapter,
@@ -21,6 +23,7 @@ from trading_lab.ports import (
     ParameterLookupError,
     ParameterStorePort,
     StateStorePort,
+    TradeSheetLoggerPort,
 )
 from trading_lab.schemas import RiskGateOutput
 from trading_lab.workflow import OrderExecutionStageService, WorkflowConfig
@@ -71,12 +74,19 @@ def _build_default_notifier(config: WorkflowConfig) -> NotifierPort:
     return NoOpNotifierAdapter()
 
 
+def _build_default_sheet_logger(config: WorkflowConfig) -> TradeSheetLoggerPort:
+    if config.google_sheets_logging_enabled:
+        return GoogleSheetsTradeLogger.from_env(dry_run=config.dry_run)
+    return NoOpTradeSheetLogger()
+
+
 def handle_execute_orders(
     event: Mapping[str, Any],
     *,
     broker_port: BrokerExecutionPort | None = None,
     state_store: StateStorePort | None = None,
     notifier: NotifierPort | None = None,
+    sheet_logger: TradeSheetLoggerPort | None = None,
     config: WorkflowConfig | None = None,
 ) -> dict[str, Any]:
     """Execute ExecuteOrders stage with explicit dependency injection."""
@@ -85,11 +95,13 @@ def handle_execute_orders(
     resolved_broker = broker_port or _build_default_broker_port(resolved_config)
     resolved_state_store = state_store or _build_default_state_store(resolved_config)
     resolved_notifier = notifier or _build_default_notifier(resolved_config)
+    resolved_sheet_logger = sheet_logger or _build_default_sheet_logger(resolved_config)
     service = OrderExecutionStageService(
         broker_port=resolved_broker,
         state_store=resolved_state_store,
         notifier=resolved_notifier,
         config=resolved_config,
+        sheet_logger=resolved_sheet_logger,
     )
     output = service.execute_orders(risk_output)
     return output.model_dump(mode="json")
