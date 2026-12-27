@@ -79,6 +79,7 @@ Watchlist signal evaluation is intentionally **batched inside a single `Evaluate
 | **IAM & Bootstrap** | Every IAM role (4 Lambdas + State Machine + Scheduler) attaches `antigravity-cdk-boundary`; CDK bootstrap qualifier `agy01`; zero static AWS keys in CI/CD (GitHub OIDC `github-actions-cdk-deploy`) |
 | **Zero Paid Networking / KMS** | Zero `AWS::EC2::VPC`, zero `AWS::EC2::NatGateway`, zero `AWS::KMS::Key`, zero `AWS::Lambda::Url`, zero Provisioned Concurrency |
 | **Native Failure Alerting** | `NotifyFailure` calls `arn:aws:states:::sns:publish` directly to `shared-event-bus` (`/shared/events/bus-topic-arn`) with `MessageAttributes` (`event_type="notification.email.requested"`, `source="trading-lab"`, `schema_version="1.0"`) for `$0` attribute filtering by `email-dispatcher` |
+| **Non-Blocking Sheets Logging** | `RunRiskGate` and `ExecuteOrders` attach the provider-owned `google-drive-service-invoker` `ManagedPolicy` (zero hardcoded `google-drive-service` Lambda ARNs) and batch-append blocked decisions and executed trades via `google-drive-client` (`v0.2.0`) inside `client.best_effort()` without adding Step Functions states |
 
 ---
 
@@ -86,7 +87,7 @@ Watchlist signal evaluation is intentionally **batched inside a single `Evaluate
 
 - `src/trading_lab/schemas.py` — Strict Pydantic v2 (`extra="forbid"`) ASL stage payload contracts (`RunContext`, `MarketClockOutput`, `SignalEvaluationOutput`, `RiskGateOutput`, `OrderExecutionOutput`), deterministic `build_order_idempotency_key()`, and `EventEnvelope` / `EmailNotificationPayload`.
 - `src/trading_lab/ports.py` — SOLID `Protocol` interfaces (`MarketClockPort`, `MarketDataPort`, `SignalGeneratorPort`, `PortfolioReadPort`, `RiskEnginePort`, `BrokerExecutionPort`, `StateStorePort`, `NotifierPort`, `ParameterStorePort`) and `RetryableNetworkError`.
-- `src/trading_lab/adapters.py` — Pure stdlib + Pydantic + `boto3` adapters (`CachedSSMParameterStore`, `SigV4StateStoreAdapter`, `SnsNotifierAdapter`, `AlpacaRestClockAdapter`, `LocalRegularSessionClockAdapter`, `YahooChartSyncMarketDataAdapter`, `AlpacaRestBrokerExecutionAdapter`, `VirtualBrokerExecutionAdapter`).
+- `src/trading_lab/adapters/` — Pure stdlib + Pydantic + `boto3` adapters (`core.py` for SSM/SigV4/SNS/Alpaca/Yahoo/virtual ledger, plus `google_sheets_logger.py` for non-blocking `google-drive-client` `v0.2.0` append-only sheet logging).
 - `src/trading_lab/workflow.py` — Single-responsibility stage services (`MarketClockStageService`, `SignalEvaluationStageService`, `RiskGateStageService`, `OrderExecutionStageService`) reusing `trading_lab.quant` (`RealizedVolRegimeClassifier`, `CompositeQuantEvaluator`, `deduplicate_daily_bars`, `REGIME_MULTIPLIERS`).
 - `src/trading_lab/handlers/` — Thin Lambda entrypoints (`check_market_clock.py`, `evaluate_signals.py`, `run_risk_gate.py`, `execute_orders.py`).
 - `infra/` — AWS CDK v2 stack (`infra/app.py`, `infra/constructs/stage_lambda.py`, `infra/constructs/trading_workflow.py`).
@@ -107,6 +108,16 @@ poetry install
 2. `poetry run mypy src`
 3. `poetry run pytest`
 4. `poetry run cdk synth --quiet`
+
+### Private Package Auth & Runner-Side ARM64 Lambda Bundling
+
+`Trading-Lab` depends on the private `google-drive-client` (`v0.2.0`) package. CI and deploy workflows (`.github/workflows/cdk-deploy.yml`) use the repository secret `PRIVATE_PACKAGES_PAT` to configure Git `insteadOf` credentials before `poetry install`, then run `./scripts/bundle_lambda.sh` to stage `trading_lab` + `google_drive_client` into `build/lambda/` without Docker and deploy with `REQUIRE_LAMBDA_BUNDLE=true`.
+
+```bash
+# Bundle ARM64 Lambda code locally (requires git access to private chadbartel repos)
+./scripts/bundle_lambda.sh
+REQUIRE_LAMBDA_BUNDLE=true poetry run cdk synth --quiet
+```
 
 ---
 

@@ -10,6 +10,30 @@ from aws_cdk import aws_logs as logs
 from constructs import Construct
 
 
+def resolve_lambda_code_path(
+    project_root: Path,
+    *,
+    package_name: str,
+    require_bundle: bool = False,
+) -> Path:
+    """Resolve the Lambda asset directory, preferring the host-built ARM64 bundle.
+
+    Uses ``build/lambda`` when ``./scripts/bundle_lambda.sh`` has staged ``trading_lab``
+    and private pure-Python packages (``google-drive-client``) on the runner with zero Docker,
+    and falls back to ``src/`` for offline ``pytest`` and ``cdk synth`` checks unless
+    ``require_bundle=True``.
+    """
+    bundle_dir = project_root / "build" / "lambda"
+    if (bundle_dir / package_name / "__init__.py").is_file():
+        return bundle_dir
+    if require_bundle:
+        raise ValueError(
+            f"Lambda bundle not found at '{bundle_dir}'. "
+            "Run './scripts/bundle_lambda.sh' before deploying."
+        )
+    return project_root / "src"
+
+
 class ZeroCostStageLambda(Construct):
     """Single-responsibility Python 3.14 ARM64 Lambda stage with zero-cost guardrails.
 

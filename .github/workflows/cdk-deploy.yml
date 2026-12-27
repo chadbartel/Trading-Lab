@@ -23,6 +23,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.14
         id: setup-python
@@ -39,12 +41,27 @@ jobs:
         run: |
           pip install poetry
           poetry config virtualenvs.in-project true
+          poetry config system-git-client true
 
       - name: Cache Poetry virtual environment
         uses: actions/cache@v4
         with:
           path: .venv
           key: venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('poetry.lock', 'pyproject.toml') }}
+
+      - name: Configure git auth for private Python packages
+        env:
+          PRIVATE_PACKAGES_PAT: ${{ secrets.PRIVATE_PACKAGES_PAT }}
+        run: |
+          set +x
+          PAT="$(printf '%s' "${PRIVATE_PACKAGES_PAT:-}" | tr -d '\r\n' | xargs)"
+          if [[ -n "${PAT}" ]]; then
+            git config --global --add url."https://x-access-token:${PAT}@github.com/chadbartel/".insteadOf "https://github.com/chadbartel/"
+            git config --global --add url."https://x-access-token:${PAT}@github.com/chadbartel/".insteadOf "git@github.com:chadbartel/"
+            echo "Configured git auth for private chadbartel Python packages."
+          else
+            echo "PRIVATE_PACKAGES_PAT is unset; skipping private package git auth."
+          fi
 
       - name: Select Python 3.14 environment and install dependencies
         run: |
@@ -74,6 +91,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.14
         id: setup-python
@@ -90,6 +109,7 @@ jobs:
         run: |
           pip install poetry
           poetry config virtualenvs.in-project true
+          poetry config system-git-client true
 
       - name: Cache Poetry virtual environment
         uses: actions/cache@v4
@@ -97,10 +117,27 @@ jobs:
           path: .venv
           key: venv-${{ runner.os }}-py${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('poetry.lock', 'pyproject.toml') }}
 
+      - name: Configure git auth for private Python packages
+        env:
+          PRIVATE_PACKAGES_PAT: ${{ secrets.PRIVATE_PACKAGES_PAT }}
+        run: |
+          set +x
+          PAT="$(printf '%s' "${PRIVATE_PACKAGES_PAT:-}" | tr -d '\r\n' | xargs)"
+          if [[ -n "${PAT}" ]]; then
+            git config --global --add url."https://x-access-token:${PAT}@github.com/chadbartel/".insteadOf "https://github.com/chadbartel/"
+            git config --global --add url."https://x-access-token:${PAT}@github.com/chadbartel/".insteadOf "git@github.com:chadbartel/"
+            echo "Configured git auth for private chadbartel Python packages."
+          else
+            echo "PRIVATE_PACKAGES_PAT is unset; skipping private package git auth."
+          fi
+
       - name: Select Python 3.14 environment and install dependencies
         run: |
           poetry env use python3.14
           poetry install --no-interaction --no-ansi
+
+      - name: Bundle Lambda package and ARM64 dependencies on runner (no Docker)
+        run: ./scripts/bundle_lambda.sh
 
       - name: Configure AWS credentials (GitHub OIDC)
         uses: aws-actions/configure-aws-credentials@v6
@@ -110,6 +147,8 @@ jobs:
           mask-aws-account-id: true
 
       - name: Deploy AWS CDK stacks
+        env:
+          REQUIRE_LAMBDA_BUNDLE: "true"
         run: npx --yes aws-cdk deploy --all --require-approval never --outputs-file cdk-outputs.json
 
       - name: Write stack outputs to job summary

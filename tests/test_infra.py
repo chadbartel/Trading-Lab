@@ -291,10 +291,11 @@ def test_zero_cost_guardrails_permissions_boundary_and_bootstrap_qualifier(
 ) -> None:
     template_json = trading_pipeline_template.to_json()
 
-    # Zero paid networking, KMS CMK, Function URL, or Provisioned Concurrency resources
+    # Zero paid networking, KMS CMK, Secrets Manager, Function URL, or Provisioned Concurrency
     trading_pipeline_template.resource_count_is("AWS::KMS::Key", 0)
     trading_pipeline_template.resource_count_is("AWS::EC2::VPC", 0)
     trading_pipeline_template.resource_count_is("AWS::EC2::NatGateway", 0)
+    trading_pipeline_template.resource_count_is("AWS::SecretsManager::Secret", 0)
     trading_pipeline_template.resource_count_is("AWS::Lambda::Url", 0)
     trading_pipeline_template.resource_count_is("AWS::Lambda::Version", 0)
     trading_pipeline_template.resource_count_is("AWS::Lambda::Alias", 0)
@@ -318,6 +319,80 @@ def test_zero_cost_guardrails_permissions_boundary_and_bootstrap_qualifier(
     assert "/shared/services/state-store/url" in ssm_defaults
     assert "/shared/services/state-store/arn" in ssm_defaults
     assert params["BootstrapVersion"]["Default"] == "/cdk-bootstrap/agy01/version"
+
+
+def test_google_drive_invoker_managed_policy_and_declarative_sheets_env(
+    trading_pipeline_template: Template,
+) -> None:
+    template_json = trading_pipeline_template.to_json()
+    serialized = json.dumps(template_json)
+
+    # Zero hardcoded google-drive-service Lambda ARNs anywhere in template
+    assert "/google-drive-service/lambda-arn" not in serialized
+    assert "google-drive-service-handler" not in serialized
+
+    # Strictly RunRiskGateStage and ExecuteOrdersStage attach google-drive-service-invoker
+    roles = trading_pipeline_template.find_resources("AWS::IAM::Role")
+    invoker_policy_holders = [
+        logical_id
+        for logical_id, role in roles.items()
+        if "google-drive-service-invoker"
+        in json.dumps(role["Properties"].get("ManagedPolicyArns", []))
+    ]
+    assert len(invoker_policy_holders) == 2
+    assert any("RunRiskGateStage" in lid for lid in invoker_policy_holders)
+    assert any("ExecuteOrdersStage" in lid for lid in invoker_policy_holders)
+
+    # Declarative non-secret Google Sheets env vars configured on both logging Lambdas
+    for fn_name in ("trading-lab-run-risk-gate", "trading-lab-execute-orders"):
+        trading_pipeline_template.has_resource_properties(
+            "AWS::Lambda::Function",
+            {
+                "FunctionName": fn_name,
+                "Environment": {
+                    "Variables": Match.object_like(
+                        {
+                            "GOOGLE_SHEETS_LOGGING_ENABLED": "true",
+                            "GOOGLE_SHEETS_SERVICE_NAME": "trading-lab",
+                            "GOOGLE_SHEETS_DOC_KEY": "trade-history",
+                            "GOOGLE_SHEETS_TITLE": "Trading Lab - Trade & Decision History",
+                            "GOOGLE_SHEETS_DECISIONS_TAB": "decisions_and_trades",
+                        }
+                    )
+                },
+            },
+        )
+
+
+def test_resolve_lambda_code_path_prefers_bundle_and_enforces_require_bundle(
+    tmp_path: Any,
+) -> None:
+    import pytest
+
+    from infra.constructs.stage_lambda import resolve_lambda_code_path
+
+    src_dir = tmp_path / "src"
+    (src_dir / "trading_lab").mkdir(parents=True)
+    (src_dir / "trading_lab" / "__init__.py").write_text("", encoding="utf-8")
+
+    # Offline fallback to src/ when build/lambda is absent
+    assert (
+        resolve_lambda_code_path(tmp_path, package_name="trading_lab", require_bundle=False)
+        == src_dir
+    )
+
+    # Deploy guard rejects missing bundle when REQUIRE_LAMBDA_BUNDLE=true
+    with pytest.raises(ValueError, match="Lambda bundle not found"):
+        resolve_lambda_code_path(tmp_path, package_name="trading_lab", require_bundle=True)
+
+    # Prefers build/lambda once ./scripts/bundle_lambda.sh has staged the package
+    bundle_dir = tmp_path / "build" / "lambda"
+    (bundle_dir / "trading_lab").mkdir(parents=True)
+    (bundle_dir / "trading_lab" / "__init__.py").write_text("", encoding="utf-8")
+    assert (
+        resolve_lambda_code_path(tmp_path, package_name="trading_lab", require_bundle=True)
+        == bundle_dir
+    )
 
 
 def test_dockerfile_matches_python_314_requirement() -> None:

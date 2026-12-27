@@ -9,6 +9,7 @@ packages = [{ include = "trading_lab", from = "src" }]
 python = ">=3.14,<4.0"
 pydantic = ">=2.12,<3.0"
 boto3 = ">=1.44,<2.0"
+google-drive-client = { git = "https://github.com/chadbartel/google-drive-client.git", tag = "v0.2.0" }
 alpaca-py = ">=0.45.0"
 fastapi = ">=0.160.0"
 uvicorn = { version = ">=0.50.0", extras = ["standard"] }

@@ -7,6 +7,7 @@ Pydantic v2 models (``trading_lab.schemas``) and injected ``Protocol`` ports
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -26,6 +27,7 @@ from trading_lab.ports import (
     RiskEnginePort,
     SignalGeneratorPort,
     StateStorePort,
+    TradeSheetLoggerPort,
 )
 from trading_lab.quant.ports import deduplicate_daily_bars
 from trading_lab.quant.regime import RealizedVolRegimeClassifier
@@ -47,10 +49,14 @@ from trading_lab.schemas import (
     RejectedProposal,
     RiskGateOutput,
     RunContext,
+    SheetDecisionStatus,
+    SheetExecutionMode,
+    SheetTradeDecisionRow,
     SignalEvaluationOutput,
     SignalProposal,
     StateStorePutItem,
     build_order_idempotency_key,
+    to_et_iso,
     utc_now_iso,
 )
 
@@ -59,6 +65,241 @@ logger = logging.getLogger(__name__)
 MARKET_TIMEZONE = ZoneInfo("America/New_York")
 STATE_STORE_TTL_SECONDS = 90 * 86_400
 _EPS = 1e-12
+
+QUANT_GATE_RULE_CODES = frozenset(
+    {
+        "RULE_STRESS_REGIME_BLOCKED",
+        "RULE_NEGATIVE_SIGNAL",
+        "RULE_LOW_CONFIDENCE",
+        "RULE_ZERO_SIZED_NOTIONAL",
+    }
+)
+RISK_GATE_RULE_CODES = frozenset(
+    {
+        "RULE_DAILY_DRAWDOWN_KILLSWITCH",
+        "RULE_MAX_POSITION_CAP",
+        "RULE_MAX_PORTFOLIO_EXPOSURE",
+        "RULE_INSUFFICIENT_CASH",
+        "RULE_NO_OPEN_POSITION",
+        "RULE_TICKER_NOT_ALLOWED",
+        "RULE_INVALID_STOP_LOSS",
+        "RULE_PAPER_ONLY_VIOLATION",
+    }
+)
+
+
+def classify_rejection(rule_code: str) -> tuple[SheetDecisionStatus, bool, str]:
+    """Map deterministic risk-gate rule_code to (decision_status, blocked_by_quant, block_gate)."""
+    normalized = rule_code.strip().upper()
+    if normalized in QUANT_GATE_RULE_CODES:
+        return ("QUANT_BLOCKED", True, "quant_gate")
+    if normalized in RISK_GATE_RULE_CODES:
+        return ("RISK_BLOCKED", False, "risk_gate")
+    if normalized == "RULE_DUPLICATE_RUN_ORDER":
+        return ("SKIPPED", False, "idempotency_gate")
+    if normalized == "HOLD_NO_ACTION":
+        return ("SKIPPED", False, "signal_filter")
+    return ("RISK_BLOCKED", False, "risk_gate")
+
+
+def _format_signal_breakdown(breakdown: Mapping[str, float]) -> str:
+    if not breakdown:
+        return ""
+    return json.dumps(
+        {str(k): round(float(v), 6) for k, v in sorted(breakdown.items())},
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+def _resolve_execution_mode(paper_only: bool) -> SheetExecutionMode:
+    return "PAPER" if paper_only else "LIVE"
+
+
+def build_rejected_sheet_rows(
+    signal_output: SignalEvaluationOutput,
+    risk_output: RiskGateOutput,
+    *,
+    paper_only: bool = True,
+) -> list[SheetTradeDecisionRow]:
+    """Build append-only sheet rows for every blocked/skipped proposal in RunRiskGate."""
+    proposals_by_symbol: dict[str, SignalProposal] = {
+        p.symbol.upper(): p for p in signal_output.proposals
+    }
+    diagnostics = signal_output.regime_diagnostics
+    timestamp_et = to_et_iso(risk_output.evaluated_at_utc)
+    execution_mode = _resolve_execution_mode(paper_only)
+
+    rows: list[SheetTradeDecisionRow] = []
+    for rejected in risk_output.rejected_reasons:
+        sym = rejected.symbol.upper()
+        proposal = proposals_by_symbol.get(sym)
+        decision_status, blocked_by_quant, block_gate = classify_rejection(rejected.rule_code)
+        idempotency_key = (
+            build_order_idempotency_key(
+                run_id=risk_output.run_id,
+                session_date=risk_output.session_date,
+                symbol=sym,
+                side=rejected.requested_side,
+            )
+            if rejected.requested_side in ("BUY", "SELL")
+            else ""
+        )
+        rows.append(
+            SheetTradeDecisionRow(
+                run_id=risk_output.run_id,
+                event_timestamp_et=timestamp_et,
+                session_date=risk_output.session_date,
+                stage_name="RunRiskGate",
+                execution_mode=execution_mode,
+                broker_mode="",
+                ticker=sym,
+                idempotency_key=idempotency_key,
+                decision_status=decision_status,
+                blocked_by_quant=blocked_by_quant,
+                block_gate=block_gate,
+                block_reasons=f"{rejected.rule_code}: {rejected.reason}",
+                market_regime=risk_output.market_regime.value,
+                market_proxy_symbol=diagnostics.proxy_symbol,
+                market_proxy_vol_ratio=diagnostics.vol_ratio,
+                market_proxy_return_zscore=diagnostics.latest_return_zscore,
+                market_outlier_triggered=diagnostics.outlier_triggered,
+                symbol_regime=proposal.regime.value if proposal else "",
+                composite_score=proposal.composite_score if proposal else None,
+                confidence=proposal.confidence if proposal else None,
+                signal_breakdown=(
+                    _format_signal_breakdown(proposal.signal_breakdown) if proposal else ""
+                ),
+                latest_price=proposal.latest_price if proposal else None,
+                realized_vol_20d=proposal.realized_vol_20d if proposal else None,
+                baseline_vol_60d=proposal.baseline_vol_60d if proposal else None,
+                vol_ratio=proposal.vol_ratio if proposal else None,
+                atr_14=proposal.atr_14 if proposal else None,
+                regime_multiplier=(
+                    REGIME_MULTIPLIERS.get(proposal.regime, 1.0) if proposal else None
+                ),
+                vol_target_multiplier=None,
+                stop_loss_price=None,
+                stop_loss_pct=None,
+                order_id="",
+                side=rejected.requested_side,
+                order_type="",
+                requested_qty=None,
+                filled_qty=None,
+                requested_notional=None,
+                filled_avg_price=None,
+                order_status="",
+                slippage_bps=None,
+                portfolio_equity=risk_output.portfolio_equity,
+                buying_power=risk_output.portfolio_cash,
+                daily_drawdown_pct=risk_output.daily_drawdown_pct,
+                realized_pnl=None,
+                rationale=proposal.rationale if proposal else "",
+            )
+        )
+    return rows
+
+
+def build_executed_sheet_rows(
+    risk_output: RiskGateOutput,
+    execution_output: OrderExecutionOutput,
+    canonical_orders: Sequence[ApprovedOrder],
+    *,
+    paper_only: bool = True,
+) -> list[SheetTradeDecisionRow]:
+    """Build append-only sheet rows for every order processed in ExecuteOrders."""
+    orders_by_key: dict[str, ApprovedOrder] = {
+        order.idempotency_key: order for order in canonical_orders
+    }
+    diagnostics = risk_output.regime_diagnostics
+    timestamp_et = to_et_iso(execution_output.executed_at_utc)
+    execution_mode = _resolve_execution_mode(paper_only)
+
+    rows: list[SheetTradeDecisionRow] = []
+    for record in execution_output.executions:
+        order = orders_by_key.get(record.idempotency_key)
+        if record.status in ("submitted", "filled"):
+            decision_status: SheetDecisionStatus = "EXECUTED"
+            block_gate = ""
+            block_reasons = ""
+        elif record.status == "deduplicated":
+            decision_status = "SKIPPED"
+            block_gate = "idempotency_gate"
+            block_reasons = record.message
+        else:
+            decision_status = "ORDER_FAILED"
+            block_gate = "broker_execution"
+            block_reasons = record.message
+
+        slippage_bps: float | None = None
+        if (
+            decision_status == "EXECUTED"
+            and order is not None
+            and order.reference_price > _EPS
+        ):
+            direction = 1.0 if order.side == "BUY" else -1.0
+            slippage_bps = round(
+                ((record.fill_price - order.reference_price) / order.reference_price)
+                * 10_000.0
+                * direction,
+                4,
+            )
+
+        rows.append(
+            SheetTradeDecisionRow(
+                run_id=execution_output.run_id,
+                event_timestamp_et=timestamp_et,
+                session_date=execution_output.session_date,
+                stage_name="ExecuteOrders",
+                execution_mode=execution_mode,
+                broker_mode=record.broker_mode,
+                ticker=record.symbol.upper(),
+                idempotency_key=record.idempotency_key,
+                decision_status=decision_status,
+                blocked_by_quant=False,
+                block_gate=block_gate,
+                block_reasons=block_reasons,
+                market_regime=risk_output.market_regime.value,
+                market_proxy_symbol=diagnostics.proxy_symbol if diagnostics else "",
+                market_proxy_vol_ratio=diagnostics.vol_ratio if diagnostics else None,
+                market_proxy_return_zscore=(
+                    diagnostics.latest_return_zscore if diagnostics else None
+                ),
+                market_outlier_triggered=(
+                    diagnostics.outlier_triggered if diagnostics else None
+                ),
+                symbol_regime=order.regime.value if order else "",
+                composite_score=order.composite_score if order else None,
+                confidence=order.confidence if order else None,
+                signal_breakdown=(
+                    _format_signal_breakdown(order.signal_breakdown) if order else ""
+                ),
+                latest_price=order.reference_price if order else record.fill_price,
+                realized_vol_20d=order.realized_vol_20d if order else None,
+                baseline_vol_60d=order.baseline_vol_60d if order else None,
+                vol_ratio=order.vol_ratio if order else None,
+                atr_14=order.atr_14 if order else None,
+                regime_multiplier=order.regime_multiplier if order else None,
+                vol_target_multiplier=order.vol_target_multiplier if order else None,
+                stop_loss_price=order.stop_loss_price if order else record.stop_loss_price,
+                stop_loss_pct=order.stop_loss_pct if order else None,
+                order_id=record.broker_order_id,
+                side=record.side,
+                order_type="market",
+                requested_qty=order.quantity if order else record.quantity,
+                filled_qty=record.quantity,
+                requested_notional=order.notional if order else record.notional,
+                filled_avg_price=record.fill_price,
+                order_status=record.status,
+                slippage_bps=slippage_bps,
+                portfolio_equity=risk_output.portfolio_equity,
+                buying_power=risk_output.portfolio_cash,
+                daily_drawdown_pct=risk_output.daily_drawdown_pct,
+                realized_pnl=None,
+                rationale=(order.reason if order and order.reason else record.message),
+            )
+        )
+    return rows
 
 
 def _parse_bool_env(raw: str | None, *, default: bool) -> bool:
@@ -125,6 +366,8 @@ class WorkflowConfig:
     state_store_url: str = ""
     shared_events_topic_arn: str = ""
     enable_execution_summary_email: bool = False
+    google_sheets_logging_enabled: bool = False
+    dry_run: bool = False
     order_execution_enabled: bool = False
     config_ssm_prefix: str = "/trading-lab/config"
     execution_ssm_prefix: str = "/trading-lab/execution"
@@ -191,6 +434,10 @@ class WorkflowConfig:
             enable_execution_summary_email=_parse_bool_env(
                 source.get("ENABLE_EXECUTION_SUMMARY_EMAIL"), default=False
             ),
+            google_sheets_logging_enabled=_parse_bool_env(
+                source.get("GOOGLE_SHEETS_LOGGING_ENABLED"), default=False
+            ),
+            dry_run=_parse_bool_env(source.get("DRY_RUN"), default=False),
             order_execution_enabled=_parse_bool_env(
                 source.get("ORDER_EXECUTION_ENABLED"), default=False
             ),
@@ -413,6 +660,7 @@ class DeterministicWorkflowRiskEngine:
                 run_id=signal_output.run_id,
                 session_date=signal_output.session_date,
                 market_regime=signal_output.market_regime,
+                regime_diagnostics=signal_output.regime_diagnostics,
                 portfolio_equity=account.equity,
                 portfolio_cash=account.cash,
                 daily_drawdown_pct=account.daily_drawdown_pct,
@@ -513,6 +761,12 @@ class DeterministicWorkflowRiskEngine:
                         regime_multiplier=REGIME_MULTIPLIERS.get(proposal.regime, 1.0),
                         vol_target_multiplier=1.0,
                         composite_score=proposal.composite_score,
+                        confidence=proposal.confidence,
+                        realized_vol_20d=proposal.realized_vol_20d,
+                        baseline_vol_60d=proposal.baseline_vol_60d,
+                        vol_ratio=proposal.vol_ratio,
+                        atr_14=proposal.atr_14,
+                        signal_breakdown=dict(proposal.signal_breakdown),
                         paper_only=True,
                         reason=f"Approved risk-reducing exit of {position.quantity:.4f} {sym}.",
                     )
@@ -681,6 +935,12 @@ class DeterministicWorkflowRiskEngine:
                     regime_multiplier=regime_mult,
                     vol_target_multiplier=round(vol_mult, 6),
                     composite_score=proposal.composite_score,
+                    confidence=proposal.confidence,
+                    realized_vol_20d=proposal.realized_vol_20d,
+                    baseline_vol_60d=proposal.baseline_vol_60d,
+                    vol_ratio=proposal.vol_ratio,
+                    atr_14=proposal.atr_14,
+                    signal_breakdown=dict(proposal.signal_breakdown),
                     paper_only=True,
                     reason=(
                         f"Approved vol-targeted BUY {qty:.4f} {sym} (~${sized_notional:,.2f}) "
@@ -695,6 +955,7 @@ class DeterministicWorkflowRiskEngine:
             session_date=signal_output.session_date,
             evaluated_at_utc=utc_now_iso(),
             market_regime=signal_output.market_regime,
+            regime_diagnostics=signal_output.regime_diagnostics,
             portfolio_equity=equity,
             portfolio_cash=float(account.cash),
             daily_drawdown_pct=drawdown,
@@ -713,11 +974,13 @@ class RiskGateStageService:
         risk_engine: RiskEnginePort,
         state_store: StateStorePort,
         config: WorkflowConfig,
+        sheet_logger: TradeSheetLoggerPort | None = None,
     ) -> None:
         self._portfolio_port = portfolio_port
         self._risk_engine = risk_engine
         self._state_store = state_store
         self._config = config
+        self._sheet_logger = sheet_logger
 
     def run_risk_gate(self, signal_output: SignalEvaluationOutput) -> RiskGateOutput:
         """Evaluate proposals against deterministic risk guardrails and duplicate-run state."""
@@ -750,11 +1013,33 @@ class RiskGateStageService:
         if prior_run is not None:
             existing_keys.update(candidate_keys)
 
-        return self._risk_engine.evaluate(
+        risk_output = self._risk_engine.evaluate(
             signal_output,
             account,
             existing_order_keys=existing_keys,
         )
+
+        if (
+            self._sheet_logger is not None
+            and not self._config.dry_run
+            and risk_output.rejected_reasons
+        ):
+            try:
+                rows = build_rejected_sheet_rows(
+                    signal_output,
+                    risk_output,
+                    paper_only=self._config.paper_only,
+                )
+                if rows:
+                    self._sheet_logger.log_decisions_and_trades(rows)
+            except Exception as exc:
+                logger.warning(
+                    "Non-blocking Google Sheets logging failed in RunRiskGate: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+
+        return risk_output
 
 
 class OrderExecutionStageService:
@@ -767,11 +1052,13 @@ class OrderExecutionStageService:
         state_store: StateStorePort,
         notifier: NotifierPort,
         config: WorkflowConfig,
+        sheet_logger: TradeSheetLoggerPort | None = None,
     ) -> None:
         self._broker_port = broker_port
         self._state_store = state_store
         self._notifier = notifier
         self._config = config
+        self._sheet_logger = sheet_logger
 
     def execute_orders(self, risk_output: RiskGateOutput) -> OrderExecutionOutput:
         """Submit approved orders idempotently and persist execution state."""
@@ -921,7 +1208,7 @@ class OrderExecutionStageService:
             )
             notification_sent = True
 
-        return OrderExecutionOutput(
+        output = OrderExecutionOutput(
             run_id=risk_output.run_id,
             session_date=risk_output.session_date,
             executed_at_utc=utc_now_iso(),
@@ -933,3 +1220,26 @@ class OrderExecutionStageService:
             notification_sent=notification_sent,
             executions=executions,
         )
+
+        if (
+            self._sheet_logger is not None
+            and not self._config.dry_run
+            and executions
+        ):
+            try:
+                rows = build_executed_sheet_rows(
+                    risk_output,
+                    output,
+                    canonical_orders,
+                    paper_only=self._config.paper_only,
+                )
+                if rows:
+                    self._sheet_logger.log_decisions_and_trades(rows)
+            except Exception as exc:
+                logger.warning(
+                    "Non-blocking Google Sheets logging failed in ExecuteOrders: %s: %s",
+                    type(exc).__name__,
+                    exc,
+                )
+
+        return output
