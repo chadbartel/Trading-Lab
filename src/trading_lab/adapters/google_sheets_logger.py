@@ -7,14 +7,28 @@ import logging
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
-
-from google_drive_client import (
-    AwsLambdaGoogleDriveClient,
-    GoogleDriveClientError,
-    GoogleDriveClientPort,
-)
+from typing import TYPE_CHECKING, Any
 
 from trading_lab.schemas import SheetTradeDecisionRow
+
+if TYPE_CHECKING:
+    from google_drive_client import GoogleDriveClientPort
+
+_AWS_LAMBDA_CLIENT_CLS: type[Any] | None
+_DRIVE_CLIENT_ERROR_CLS: type[Exception]
+try:
+    from google_drive_client import (
+        AwsLambdaGoogleDriveClient as _ImportedAwsLambdaGoogleDriveClient,
+    )
+    from google_drive_client import (
+        GoogleDriveClientError as _ImportedGoogleDriveClientError,
+    )
+
+    _AWS_LAMBDA_CLIENT_CLS = _ImportedAwsLambdaGoogleDriveClient
+    _DRIVE_CLIENT_ERROR_CLS = _ImportedGoogleDriveClientError
+except ModuleNotFoundError:  # pragma: no cover - monolith Docker image omits AWS-only client
+    _AWS_LAMBDA_CLIENT_CLS = None
+    _DRIVE_CLIENT_ERROR_CLS = RuntimeError
 
 logger = logging.getLogger(__name__)
 
@@ -81,13 +95,21 @@ class NoOpTradeSheetLogger:
         _ = rows
 
 
+class _DisabledGoogleDriveClient:
+    """Fallback client stub used when google-drive-client is omitted (local monolith runtime)."""
+
+    def append_rows(self, **kwargs: Any) -> Any:
+        _ = kwargs
+        return None
+
+
 class GoogleSheetsTradeLogger:
     """Append-only, strictly non-blocking TradeSheetLoggerPort backed by google-drive-client."""
 
     def __init__(
         self,
         *,
-        client: GoogleDriveClientPort,
+        client: GoogleDriveClientPort | Any,
         config: GoogleSheetsConfig | None = None,
         enabled: bool | None = None,
         dry_run: bool = False,
@@ -106,18 +128,26 @@ class GoogleSheetsTradeLogger:
     ) -> GoogleSheetsTradeLogger:
         """Instantiate GoogleSheetsTradeLogger from environment variables."""
         config = GoogleSheetsConfig.from_env()
-        active_client: GoogleDriveClientPort = (
-            client
-            if client is not None
-            else AwsLambdaGoogleDriveClient.from_env(
+        effective_enabled = config.enabled
+        active_client: Any
+        if client is not None:
+            active_client = client
+        elif not config.enabled or _AWS_LAMBDA_CLIENT_CLS is None:
+            if config.enabled and _AWS_LAMBDA_CLIENT_CLS is None:
+                logger.warning(
+                    "google-drive-client package not installed; disabling Google Sheets logging."
+                )
+            effective_enabled = False
+            active_client = _DisabledGoogleDriveClient()
+        else:
+            active_client = _AWS_LAMBDA_CLIENT_CLS.from_env(
                 enabled=config.enabled,
                 dry_run=dry_run,
             )
-        )
         return cls(
             client=active_client,
             config=config,
-            enabled=config.enabled,
+            enabled=effective_enabled,
             dry_run=dry_run,
         )
 
@@ -170,7 +200,9 @@ class GoogleSheetsTradeLogger:
             )
 
         try:
-            if isinstance(self._client, AwsLambdaGoogleDriveClient):
+            if _AWS_LAMBDA_CLIENT_CLS is not None and isinstance(
+                self._client, _AWS_LAMBDA_CLIENT_CLS
+            ):
                 with self._client.best_effort(
                     on_error=lambda exc: self._log_warning(
                         tab_name=tab_name,
@@ -181,7 +213,7 @@ class GoogleSheetsTradeLogger:
                     _invoke_append()
             else:
                 _invoke_append()
-        except GoogleDriveClientError as exc:
+        except _DRIVE_CLIENT_ERROR_CLS as exc:
             self._log_warning(tab_name=tab_name, row_count=len(payload_rows), exc=exc)
         except Exception as exc:
             self._log_warning(tab_name=tab_name, row_count=len(payload_rows), exc=exc)
