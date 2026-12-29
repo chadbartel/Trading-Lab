@@ -93,8 +93,13 @@ def normalize_name(name: str) -> str:
 
 seen_names: set[str] = set()
 
-# Process [tool.poetry.dependencies] first so git/vcs overrides take precedence over PEP 621 names.
-poetry_deps = pyproject.get("tool", {}).get("poetry", {}).get("dependencies", {})
+# Process [tool.poetry.dependencies] and [tool.poetry.group.aws.dependencies] first
+# so AWS-only private git/vcs packages (e.g. google-drive-client) are bundled for Lambda
+# while staying excluded from monolith Docker `poetry install --only main`.
+poetry_cfg = pyproject.get("tool", {}).get("poetry", {})
+poetry_deps = {}
+poetry_deps.update(poetry_cfg.get("dependencies", {}))
+poetry_deps.update(poetry_cfg.get("group", {}).get("aws", {}).get("dependencies", {}))
 for raw_name, spec in poetry_deps.items():
     pkg_name = normalize_name(str(raw_name))
     if pkg_name in skip_names:
